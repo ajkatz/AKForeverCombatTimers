@@ -39,10 +39,14 @@ local CLASS_DEFAULTS = {
 }
 
 -- What opens each window: whose UNIT_COMBAT, and which outcomes. `mine = true` means the outcome has to
--- have been a swing of yours (the attribution question above).
+-- have been a swing of yours (the attribution question above). `stance` = the stance the ability asks
+-- for: a block in Battle Stance opens no Revenge (field report 2026-12-10: "i don't have revenge trained
+-- and not in def stance and getting the proc for it").
 local TRIGGERS = {
-    ["overpower"]     = { victim = "target", actions = { DODGE = true }, mine = true, seconds = 5 },
-    ["revenge"]       = { victim = "player", actions = { BLOCK = true, DODGE = true, PARRY = true }, seconds = 5 },
+    ["overpower"]     = { victim = "target", actions = { DODGE = true }, mine = true, seconds = 5,
+        stance = { id = 2457, name = "battle stance" } }, -- "Battle only" (the user, 2026-12-10)
+    ["revenge"]       = { victim = "player", actions = { BLOCK = true, DODGE = true, PARRY = true }, seconds = 5,
+        stance = { id = 71, name = "defensive stance" } },
     ["mongoose bite"] = { victim = "player", actions = { DODGE = true }, seconds = 5 },
     ["counterattack"] = { victim = "player", actions = { PARRY = true }, seconds = 5 },
     ["riposte"]       = { victim = "player", actions = { PARRY = true }, seconds = 5 },
@@ -92,9 +96,20 @@ function Reactive:SpellForSlot(slot)
     return self:GetTracked()[slot]
 end
 
+-- A class's own list names abilities a young character has yet to learn (Revenge, from the trainer): no
+-- row until it is learned. A list you made yourself is left as you made it (as with the DoT bars).
+local knows -- (spell, name): have you learned it? Defined with the stance question, further down.
+
 function Reactive:SlotLabel(key)
     local slot = tonumber(string.match(key or "", "^REACT(%d+)$"))
-    return slot and self:SpellForSlot(slot) or nil
+    local name = slot and self:SpellForSlot(slot) or nil
+    if name and not (ns.cdb and type(ns.cdb.reactive) == "table") then
+        local spell = string.lower(name)
+        if TRIGGERS[spell] and not knows(spell, name) then
+            return nil
+        end
+    end
+    return name
 end
 
 local function isTracked(spell)
@@ -104,6 +119,120 @@ local function isTracked(spell)
         end
     end
     return false
+end
+
+------------------------------------------------------------------------
+-- Can you press it at all? A dodge opens nothing for an ability you have not learned, or one that asks
+-- for a stance you are not in.
+--
+-- LEARNED: the client finds a spell by NAME only in your own spellbook (C_Spell.GetSpellInfo: "returns nil
+-- if spell is not found"), and C_SpellBook.IsSpellKnown says the rest. A client that will not say (no such
+-- call, a secret) holds nothing back, and using the ability settles it whatever the client said.
+--
+-- STANCE: the stance bar's own question (GetShapeshiftFormInfo: which form is active, and its spell). Not
+-- measured in a fight on this client - so where it will not say, the last stance it did name stands until
+-- the stance changes, and after that nothing is held back. Using the ability in another stance than the
+-- rule names proves the rule wrong here, and it is dropped until the next reload.
+------------------------------------------------------------------------
+local knownAnswer = {} -- [spell] = true / false, kept until the spellbook changes; nil = not asked, or it would not say
+local castProof = {}   -- [spell] = true: you used it, so you have it
+local stanceOff = {}   -- [spell] = true: used outside the stance its rule names
+local stance = { read = false, stale = true, id = 0, name = "" }
+Reactive.gates = { notLearned = 0, wrongStance = 0, stanceUnread = 0, stanceDisproved = 0, shutByStance = 0 }
+Reactive.known = {}    -- [spell] = what the client last said, for the report
+
+knows = function(spell, name)
+    if castProof[spell] then
+        return true
+    end
+    if knownAnswer[spell] ~= nil then
+        return knownAnswer[spell]
+    end
+    local getInfo = C_Spell and C_Spell.GetSpellInfo
+    if type(getInfo) ~= "function" then
+        Reactive.known[spell] = "no such call"
+        return true
+    end
+    local ok, info = pcall(getInfo, name)
+    if not ok or ns.IsSecret(info) then
+        Reactive.known[spell] = ok and "secret" or "error"
+        return true
+    end
+    local known, how = type(info) == "table", "found by name"
+    if not known then
+        how = "not found by name"
+    else
+        local id = info.spellID
+        local ask = type(C_SpellBook) == "table" and C_SpellBook.IsSpellKnown
+        if type(ask) == "function" and not ns.IsSecret(id) and type(id) == "number" then
+            local okKnown, answer = pcall(ask, id)
+            if not okKnown or ns.IsSecret(answer) then
+                Reactive.known[spell] = how .. ", known: " .. (okKnown and "secret" or "error")
+                return true
+            end
+            if answer == false then
+                known = false
+            end
+            how = how .. ", known: " .. tostring(answer)
+        end
+    end
+    knownAnswer[spell], Reactive.known[spell] = known, how
+    return known
+end
+
+-- The stance as the client names it right now: true when it said, with `stance` brought up to date.
+local function readStance()
+    if type(GetNumShapeshiftForms) ~= "function" or type(GetShapeshiftFormInfo) ~= "function" then
+        stance.said = "no such call"
+        return false
+    end
+    local ok, count = pcall(GetNumShapeshiftForms)
+    if not ok or ns.IsSecret(count) or type(count) ~= "number" then
+        stance.said = ok and "secret" or "error"
+        return false
+    end
+    local id, name = 0, ""
+    for index = 1, count do
+        local okForm, _, active, _, spellID = pcall(GetShapeshiftFormInfo, index)
+        if not okForm or ns.AnySecret(active, spellID) then
+            stance.said = okForm and "secret" or "error"
+            return false
+        end
+        if active and active ~= 0 then
+            id = type(spellID) == "number" and spellID or 0
+            local getName = C_Spell and C_Spell.GetSpellName
+            if id ~= 0 and type(getName) == "function" then
+                local okName, found = pcall(getName, id)
+                if okName and not ns.IsSecret(found) and type(found) == "string" then
+                    name = string.lower(found)
+                end
+            end
+            break
+        end
+    end
+    stance.read, stance.stale, stance.id, stance.name, stance.said = true, false, id, name, "plain"
+    return true
+end
+
+-- true = in the stance the rule names; false = in another; nil = the client will not say and what it last
+-- said is out of date.
+local function inStance(want)
+    if not readStance() and (not stance.read or stance.stale) then
+        return nil
+    end
+    return stance.id == want.id or stance.name == want.name
+end
+
+local function stanceAllows(spell, trigger)
+    if not trigger.stance or stanceOff[spell] then
+        return true
+    end
+    local answer = inStance(trigger.stance)
+    if answer == nil then
+        Reactive.gates.stanceUnread = Reactive.gates.stanceUnread + 1
+        return true
+    end
+    return answer
 end
 
 ------------------------------------------------------------------------
@@ -356,14 +485,21 @@ local function onUnitCombat(_, unit, action)
     local at = now()
     for spell, trigger in pairs(TRIGGERS) do
         if trigger.victim == unit and trigger.actions[action] and isTracked(spell) then
-            local mine, why = true, unit == "player" and "you " .. string.lower(action) .. "d" or "target dodged"
-            if trigger.mine then
-                mine, why = wasMine(at)
-            end
-            if mine then
-                openWindow(spell, trackedName(spell), at, trigger.seconds, why)
+            local name = trackedName(spell)
+            if not knows(spell, name) then
+                Reactive.gates.notLearned = Reactive.gates.notLearned + 1
+            elseif not stanceAllows(spell, trigger) then
+                Reactive.gates.wrongStance = Reactive.gates.wrongStance + 1
             else
-                Reactive.stats.notYours = Reactive.stats.notYours + 1
+                local mine, why = true, unit == "player" and "you " .. string.lower(action) .. "d" or "target dodged"
+                if trigger.mine then
+                    mine, why = wasMine(at)
+                end
+                if mine then
+                    openWindow(spell, name, at, trigger.seconds, why)
+                else
+                    Reactive.stats.notYours = Reactive.stats.notYours + 1
+                end
             end
         end
     end
@@ -389,6 +525,24 @@ local function onCast(_, _, _, spellID)
         open[spell] = nil
         Reactive.stats.closedByUse = Reactive.stats.closedByUse + 1
     end
+    local trigger = TRIGGERS[spell]
+    if trigger then
+        -- you used it: you have it, whatever the client said - and if the stance named right now is not
+        -- the one the rule asks for, the rule is wrong on this client
+        if not castProof[spell] then
+            castProof[spell] = true
+            if knownAnswer[spell] == false then
+                knownAnswer[spell] = nil
+                Reactive.known[spell] = (Reactive.known[spell] or "") .. "; used all the same"
+                ns:Fire("BARS_CHANGED")
+            end
+        end
+        if trigger.stance and not stanceOff[spell] and readStance()
+            and not (stance.id == trigger.stance.id or stance.name == trigger.stance.name) then
+            stanceOff[spell] = true
+            Reactive.gates.stanceDisproved = Reactive.gates.stanceDisproved + 1
+        end
+    end
     -- the spell a proc frees went off: its bar steps aside (see USED_SETTLE)
     for key, proc in pairs(PROCS) do
         local window = open[key]
@@ -408,6 +562,36 @@ ns:OnPlayerUnit("UNIT_AURA", checkProcs)
 for _, event in ipairs({ "SPELL_UPDATE_USABLE", "PLAYER_REGEN_ENABLED", "PLAYER_ENTERING_WORLD",
     "SPELL_ACTIVATION_OVERLAY_GLOW_SHOW", "SPELL_ACTIVATION_OVERLAY_GLOW_HIDE" }) do
     ns:On(event, checkProcs)
+end
+-- What you have learned is asked again when the spellbook changes.
+ns:On("SPELLS_CHANGED", function()
+    local was = knownAnswer
+    knownAnswer = {}
+    for spell, answer in pairs(was) do
+        if answer == false and isTracked(spell) and knows(spell, trackedName(spell)) then
+            ns:Fire("BARS_CHANGED") -- learned since: its row comes in
+            break
+        end
+    end
+end)
+-- The stance changed: a window whose ability asks for the stance you just left shuts with it. Where the
+-- client will not name the new stance, what it said before is out of date from here on.
+local function onStance()
+    if not readStance() then
+        stance.stale = true
+        return
+    end
+    for spell, window in pairs(open) do
+        local trigger = TRIGGERS[spell]
+        if trigger and trigger.stance and not stanceOff[spell]
+            and not (stance.id == trigger.stance.id or stance.name == trigger.stance.name) then
+            open[spell] = nil
+            Reactive.gates.shutByStance = Reactive.gates.shutByStance + 1
+        end
+    end
+end
+for _, event in ipairs({ "UPDATE_SHAPESHIFT_FORM", "UPDATE_SHAPESHIFT_FORMS", "PLAYER_ENTERING_WORLD" }) do
+    ns:On(event, onStance)
 end
 ns:On("PLAYER_TARGET_CHANGED", function()
     -- an Overpower window belongs to the mob that dodged; a new target has not
@@ -472,8 +656,16 @@ function Reactive:Report()
     for spell, window in pairs(open) do
         running[#running + 1] = window.name or spell
     end
+    local ruleDropped = {}
+    for spell in pairs(stanceOff) do
+        ruleDropped[#ruleDropped + 1] = spell
+    end
     return { tracked = self:GetTracked(), running = running, stats = self.stats,
-        yoursWithin = YOURS_WITHIN, procs = self.procs, procSeconds = ns.cdb and ns.cdb.procSeconds or nil }
+        yoursWithin = YOURS_WITHIN, procs = self.procs, procSeconds = ns.cdb and ns.cdb.procSeconds or nil,
+        -- what held a window back: not learned, the wrong stance - and what the client said to each question
+        gates = self.gates, known = self.known,
+        stance = { said = stance.said or "never asked", id = stance.id, name = stance.name,
+            read = stance.read, stale = stance.stale, ruleDropped = ruleDropped } }
 end
 
 ------------------------------------------------------------------------
@@ -518,4 +710,9 @@ ns:RegisterCommand("react", "which reactive abilities get a bar (Overpower, Reve
     ns:Print(string.format("windows opened %d, closed by using the ability %d, ran out %d, "
         .. "target dodges judged somebody else's %d, secret events %d, procs that fell off %d.",
         s.opened, s.closedByUse, s.expired, s.notYours, s.secretEvents, s.procGone))
+    local g = Reactive.gates
+    if g.notLearned + g.wrongStance + g.shutByStance > 0 then
+        ns:Print(string.format("held back: %d for an ability you have not learned, %d for the wrong stance; "
+            .. "%d shut when you left the stance.", g.notLearned, g.wrongStance, g.shutByStance))
+    end
 end)

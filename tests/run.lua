@@ -436,6 +436,183 @@ scenario("secret or nonsense swing payloads are ignored, not fatal", function()
     equal(ns.Swings:IsAvailable("MH"), true)
 end)
 
+scenario("a speed change the client hides in a fight (Flurry) is taken from what earlier swings showed, and the swing after says if that was right", function()
+    local ns, state = start(nil, function(s) s.attackSpeed.player = { 3.762, nil, nil } end)
+    boar(state)
+    Mock.setCombat(true)
+    state.attackSpeed.player = Mock.SECRET -- measured: the player's own attack speed is a secret in a fight
+    local function change() -- the client says each change twice in the same instant
+        Mock.fire("UNIT_ATTACK_SPEED", "player"); Mock.fire("UNIT_ATTACK_SPEED", "player")
+    end
+    -- the first time nothing is known: the bar keeps the old speed, and the swing comes early
+    Mock.swing(3.762, MH)
+    Mock.advance(0.04); change()
+    local _, _, remaining = ns.Swings:GetProgress("MH", Mock.now)
+    near(remaining, 3.722, 0.001, "no guess without a sample")
+    equal(ns.Swings.paces.unknown, 1); equal(ns.Swings.paces.guesses, 0)
+    Mock.advance(2.854)
+    Mock.swing(2.894, MH) -- the crit gave Flurry: that swing took 2.894 s
+    Mock.advance(2.894); Mock.swing(2.894, MH)
+    Mock.advance(2.894); Mock.swing(2.894, MH) -- the last charge
+    Mock.advance(0.04); change()
+    Mock.advance(3.722)
+    Mock.swing(3.762, MH) -- Flurry gone: that one took 3.762 s
+    equal(ns.cdb.swingPaces.MH["3762"]["2894"], 1, "learned: a change at 3.762 led to 2.894")
+    equal(ns.cdb.swingPaces.MH["2894"]["3762"], 1, "and one at 2.894 back to 3.762")
+    equal(ns.Swings.paces.guesses, 0, "nothing was guessed while learning")
+    -- now it is known: Flurry again
+    Mock.advance(0.04); change()
+    equal(ns.Swings.paces.guesses, 1, "one guess for the change said twice")
+    _, _, remaining = ns.Swings:GetProgress("MH", Mock.now)
+    near(remaining, 3.722 * 2.894 / 3.762, 0.001, "what was left, at the new pace")
+    Mock.advance(2.854)
+    near(select(3, ns.Swings:GetProgress("MH", Mock.now)), 0.009, 0.002, "the bar ends within a hundredth of the swing")
+    Mock.swing(2.894, MH)
+    equal(ns.Swings.paces.right, 1); equal(ns.Swings.paces.wrong, 0)
+    -- and Flurry running out, mid-swing this time: only what is left stretches
+    Mock.advance(1.0); change()
+    _, _, remaining = ns.Swings:GetProgress("MH", Mock.now)
+    near(remaining, 1.894 * 3.762 / 2.894, 0.001)
+    Mock.advance(remaining); Mock.swing(3.762, MH)
+    equal(ns.Swings.paces.right, 2)
+    -- a guess that was wrong is counted so, and the swing sets the pace straight
+    Mock.advance(0.04); change()
+    Mock.advance(3.722); Mock.swing(3.762, MH) -- (that change changed nothing)
+    equal(ns.Swings.paces.wrong, 1)
+    near(select(3, ns.Swings:GetProgress("MH", Mock.now)), 3.762, 0.001)
+    -- a pace whose changes mostly change nothing is left alone
+    ns.Swings:NotePaceChange("MH", 2.0, 2.0); ns.Swings:NotePaceChange("MH", 2.0, 2.0); ns.Swings:NotePaceChange("MH", 2.0, 1.5)
+    equal(ns.Swings:LearnedPace("MH", 2.0), nil)
+    ns.Swings:NotePaceChange("MH", 2.0, 1.5); ns.Swings:NotePaceChange("MH", 2.0, 1.5)
+    equal(ns.Swings:LearnedPace("MH", 2.0), 1.5)
+    equal(ns.Swings:LearnedPace("MH", 9.9), nil, "a pace never seen changing")
+    local report = ns.Diagnostics:Collect().player
+    equal(report.paces.guesses, 3); check(report.learnedPaces.MH["3762"], "the report carries what was learned")
+    check(report.lateness.late >= 3, "and how the swings came against the bar")
+
+    -- the knowledge is the character's: after a reload the first Flurry is already known
+    local db = AKForeverCombatTimersDB
+    ns, state = start({ db = db }, function(s) s.attackSpeed.player = { 3.762, nil, nil } end)
+    boar(state)
+    Mock.setCombat(true)
+    state.attackSpeed.player = Mock.SECRET
+    Mock.swing(3.762, MH)
+    Mock.advance(0.04); change()
+    equal(ns.Swings.paces.guesses, 1)
+    near(select(3, ns.Swings:GetProgress("MH", Mock.now)), 3.722 * 2.894 / 3.762, 0.001)
+end)
+
+scenario("a melee swing that is due and has not come holds the bar full - 'ready' - while there is a living enemy in reach to swing at", function()
+    local ns, state = start()
+    boar(state)
+    Mock.setCombat(true)
+    Mock.swing(2.6, MH)
+    run(ns, 2.8)
+    local bar = ns.Bars.bars.MH
+    equal(bar:IsShown(), true); equal(bar.time:GetText(), "ready")
+    near(bar.fill:GetWidth(), WIDTH, 0.5, "full")
+    local active, fraction, _, phase, note = ns.Swings:GetPhasedProgress("MH", Mock.now)
+    check(active); equal(fraction, 1); equal(phase, "ready"); equal(note, "held")
+    equal((ns.Swings:GetProgress("MH", Mock.now)), false, "the cooldown itself is over")
+    Mock.swing(2.6, MH) -- it lands: an ordinary bar again
+    run(ns, 1.3)
+    equal(bar.time:GetText(), "1.3")
+    -- not held for ever
+    run(ns, 1.3 + 7.9)
+    equal(bar.time:GetText(), "ready")
+    run(ns, 0.3)
+    equal((ns.Swings:GetPhasedProgress("MH", Mock.now)), false, "eight seconds and no swing: the bar lets go")
+
+    local function held(prepare)
+        local ns2, state2 = start()
+        boar(state2)
+        Mock.setCombat(true)
+        Mock.swing(2.6, MH)
+        prepare(state2)
+        Mock.advance(2.8)
+        return (ns2.Swings:GetPhasedProgress("MH", Mock.now))
+    end
+    equal(held(function() end), true)
+    equal(held(function() Mock.setCombat(false) end), false, "not out of a fight")
+    equal(held(function(s) s.dead = s.dead or {}; s.dead.target = true end), false, "not at a corpse")
+    equal(held(function() Mock.fire("PLAYER_SWING_RANGE_UPDATE", MH, false, true) end), false, "not out of reach")
+    equal(held(function(s) s.units.target = nil; Mock.fire("PLAYER_TARGET_CHANGED") end), false, "not with nothing targeted")
+    equal(held(function(s) s.units.target = { id = "tank", name = "Tanky" }; Mock.fire("PLAYER_TARGET_CHANGED") end), false, "not at a friend")
+end)
+
+scenario("each cast with a cast time is put on record against the swing before and after it, and judged against every rule (the bar follows none yet)", function()
+    local ns, state = start()
+    boar(state)
+    Mock.setCombat(true)
+    local function cast(seconds, outcome)
+        Mock.cast("player", { name = "Lightning Bolt", seconds = seconds, spellID = 15208 })
+        Mock.advance(seconds)
+        if outcome == "stopped" then
+            Mock.castEnd("player", "UNIT_SPELLCAST_INTERRUPTED")
+        else
+            Mock.fireUnit("UNIT_SPELLCAST_SUCCEEDED", "player", "player", "Cast-1", 15208)
+            Mock.castEnd("player")
+        end
+    end
+    local watch = ns.Swings.castWatch
+    -- the cooldown starts over at the cast's end
+    Mock.swing(3.0, MH)
+    Mock.advance(1.0); cast(1.5)
+    Mock.advance(3.0); Mock.swing(3.0, MH)
+    local record = watch.records[1]
+    equal(record.verdict, "restart"); near(record.afterEnd, 3.0, 0.001); near(record.sinceSwing, 1.0, 0.001)
+    near(record.length, 1.5, 0.001); near(record.dueIn, 2.0, 0.001); near(record.afterDue, 2.5, 0.001)
+    equal(record.spell, 15208); equal(record.outcome, "done"); equal(watch.verdicts.restart, 1)
+    -- the swing came due during the cast and landed just after it
+    Mock.advance(2.5); cast(1.5)
+    Mock.advance(0.1); Mock.swing(3.0, MH)
+    equal(watch.records[1].verdict, "waited"); near(watch.records[1].afterEnd, 0.1, 0.001)
+    -- the cast changed nothing
+    Mock.advance(0.5); cast(1.0)
+    Mock.advance(1.5); Mock.swing(3.0, MH)
+    equal(watch.records[1].verdict, "on time")
+    -- pushed back by the cast's own length
+    Mock.advance(0.5); cast(1.0)
+    Mock.advance(2.5); Mock.swing(3.0, MH)
+    equal(watch.records[1].verdict, "paused")
+    -- an instant in the middle of a cast is not its end; a stopped cast is on record but not counted
+    Mock.advance(0.5)
+    Mock.cast("player", { name = "Lightning Bolt", seconds = 1.0, spellID = 15208 })
+    Mock.advance(0.5)
+    Mock.fireUnit("UNIT_SPELLCAST_SUCCEEDED", "player", "player", "Cast-9", 17364) -- a proc
+    check(watch.current ~= nil, "still casting")
+    Mock.advance(0.2)
+    Mock.castEnd("player", "UNIT_SPELLCAST_INTERRUPTED")
+    equal(watch.current, nil)
+    Mock.advance(1.8); Mock.swing(3.0, MH)
+    equal(watch.records[1].outcome, "stopped"); equal(watch.mixed, 1)
+    equal(watch.verdicts.restart, 1); equal(watch.verdicts.waited, 1); equal(watch.verdicts["on time"], 1); equal(watch.verdicts.paused, 1)
+    -- a swing while the cast still runs is said so
+    Mock.advance(2.5)
+    Mock.cast("player", { name = "Lightning Bolt", seconds = 1.5, spellID = 15208 })
+    Mock.advance(0.5); Mock.swing(3.0, MH)
+    Mock.advance(1.0)
+    Mock.fireUnit("UNIT_SPELLCAST_SUCCEEDED", "player", "player", "Cast-1", 15208)
+    Mock.advance(2.0); Mock.swing(3.0, MH)
+    equal(watch.records[1].verdict, "swung during the cast")
+    -- a cast whose payload is secret is counted, never read; a cast with no swing before it is not measured
+    Mock.fireUnit("UNIT_SPELLCAST_START", "player", "player", Mock.SECRET, Mock.SECRET)
+    equal(watch.unreadable, 1)
+    Mock.advance(30)
+    local count = #watch.records
+    cast(1.5)
+    Mock.advance(1.0); Mock.swing(3.0, MH)
+    equal(#watch.records, count, "no swing for 12 s before it: nothing to measure against")
+    -- the report and the command
+    local report = ns.Diagnostics:Collect().player.castSwings
+    equal(report.verdicts.restart, 1); equal(report.records[1].verdict, "swung during the cast")
+    Mock.printed = {}
+    SlashCmdList.AKFOREVERCOMBATTIMERS("swing")
+    local said = table.concat(Mock.printed, "\n")
+    check(said:find("restart x1", 1, true) and said:find("waited x1", 1, true), said)
+    check(said:find("swings against the bar", 1, true), said)
+end)
+
 scenario("each bar: 'when used' (+ seconds after), 'always' or 'never' - locking no longer decides what shows", function()
     local ns = start()
     local bars = ns.Bars.bars
@@ -564,6 +741,10 @@ scenario("auto-watch: hostile target -> its victim; friendly target -> that frie
     state.units.target = { id = "tank", name = "Tanky" } -- healer targets the tank
     state.units.targettarget = { id = "boar", name = "Boar", hostile = true }
     Mock.fire("PLAYER_TARGET_CHANGED")
+    equal(ns.Incoming.watched, "party2", "the friend, under the group's own name for them")
+
+    state.units.target = { id = "guard", name = "Guard" } -- a friend outside the group: only "target" names them
+    Mock.fire("PLAYER_TARGET_CHANGED")
     equal(ns.Incoming.watched, "target")
 
     SlashCmdList.AKFOREVERCOMBATTIMERS("watch party2")
@@ -575,7 +756,121 @@ scenario("auto-watch: hostile target -> its victim; friendly target -> that frie
     state.units.target = { id = "boar", name = "Boar", hostile = true }
     state.units.targettarget = { id = "tank", name = "Tanky" }
     Mock.fire("PLAYER_TARGET_CHANGED")
-    equal(ns.Incoming.watched, "player", "falls back to yourself when identities are secret")
+    equal(ns.Incoming.watched, "targettarget", "who the victim is cannot be said: the enemy's victim, under its own token")
+    state.units.targettarget = nil
+    Mock.fire("UNIT_TARGET", "target")
+    equal(ns.Incoming.watched, "player", "an enemy that attacks nobody: yourself")
+end)
+
+scenario("a healer who keeps the enemy targeted sees its swings land on the tank - also when the client will not say who the tank is", function()
+    local ns, state = start()
+    state.identitySecret = true -- in the fight UnitIsUnit answers with a secret
+    state.units.party2 = { id = "tank", name = "Tanky" }
+    boar(state, { id = "tank", name = "Tanky" })
+    Mock.setCombat(true)
+    equal(ns.Incoming.watched, "targettarget")
+    for _ = 1, 5 do
+        Mock.hit("party2")       -- the client says each hit under every token the tank has
+        Mock.hit("targettarget")
+        Mock.advance(2.0)
+    end
+    equal(ns.Incoming.watched, "targettarget")
+    equal(ns.Incoming.stats.hits, 5, "each swing scored once")
+    equal(ns.Incoming.stats.matched, 4, "and every one after the first was expected")
+    Mock.advance(-0.5) -- (half a second before the next)
+    local active, _, remaining = ns.Incoming:GetProgress(Mock.now)
+    check(active); near(remaining, 0.5, 0.001)
+    ns.Bars:Update()
+    equal(ns.Bars.bars.ENEMY:IsShown(), true)
+    equal(ns.Bars.bars.ENEMY.label:GetText(), "Incoming (Tanky)")
+    -- the enemy turns on somebody else: the same attacker, the same rhythm - nothing is wiped
+    state.units.targettarget = { id = "mage", name = "Magey" }
+    Mock.fire("UNIT_TARGET", "target")
+    check((ns.Incoming:GetProgress(Mock.now)), "still timed")
+    equal(ns.Diagnostics:Collect().enemy.watching.books.party2.hits, 5, "the tank's own book learned alongside")
+    -- my own hits on the enemy are never its swings
+    local before = ns.Incoming.stats.hits
+    Mock.hit("target")
+    equal(ns.Incoming.stats.hits, before)
+    equal(ns.Incoming.books.target, nil, "and no book is kept for them")
+end)
+
+scenario("a change of target wipes nothing: the rhythm is there when you come back, and meanwhile the bar shows who is being hit", function()
+    local ns, state = start()
+    state.units.party2 = { id = "tank", name = "Tanky" }
+    boar(state)
+    Mock.setCombat(true)
+    for _ = 1, 4 do
+        Mock.hit("player")
+        Mock.advance(2.0)
+    end
+    Mock.hit("player")
+    Mock.advance(0.5)
+    -- target the tank for a heal: nobody is hitting the tank, the boar is still on you
+    state.units.target = { id = "tank", name = "Tanky" }
+    state.units.targettarget = { id = "boar", name = "Boar", hostile = true }
+    Mock.fire("PLAYER_TARGET_CHANGED")
+    equal(ns.Incoming.primary, "party2", "the bar is for the tank...")
+    equal(ns.Incoming.watched, "player", "...but nobody hits the tank: it stays on who is being hit")
+    local active, _, remaining = ns.Incoming:GetProgress(Mock.now)
+    check(active); near(remaining, 1.5, 0.001, "the boar's next swing, as learned")
+    ns.Bars:Update()
+    equal(ns.Bars.bars.ENEMY.label:GetText(), "Incoming (you)")
+    -- back on the boar
+    boar(state)
+    equal(ns.Incoming.watched, "player")
+    Mock.advance(1.5)
+    Mock.hit("player")
+    equal(ns.Incoming.stats.newAttackers, 1, "one attacker all along: never started over")
+    equal(ns.Incoming.stats.matched, 5)
+    -- the tank takes over: the first hit on them moves the bar
+    state.units.target = { id = "tank", name = "Tanky" }
+    Mock.fire("PLAYER_TARGET_CHANGED")
+    Mock.advance(1.0)
+    Mock.hit("party2")
+    equal(ns.Incoming.watched, "party2")
+    ns.Bars:Update()
+    equal(ns.Bars.bars.ENEMY.label:GetText(), "Incoming (Tanky)")
+    -- only "target" itself changes hands: a friend outside the group is somebody else after a change of target
+    state.units.target = { id = "guard", name = "Guard" }
+    Mock.fire("PLAYER_TARGET_CHANGED")
+    Mock.hit("target")
+    equal(ns.Incoming.books.target.count, 1)
+    state.units.target = { id = "guard2", name = "Another Guard" }
+    Mock.fire("PLAYER_TARGET_CHANGED")
+    check(ns.Incoming.books.target == nil or ns.Incoming.books.target.count == 0, "the first guard's hits are not the second's")
+    equal(ns.Incoming.books.party2.count, 1, "the group's books stay")
+end)
+
+scenario("nobody hitting the one the bar is for: it shows whoever in the group is being hit, and stays with them while that lasts", function()
+    local ns, state = start()
+    state.units.party1 = { id = "tank", name = "Tanky" }
+    state.units.party2 = { id = "rogue", name = "Stabby" }
+    Mock.setCombat(true)
+    equal(ns.Incoming.watched, "player", "no target: yourself")
+    Mock.hit("party1")
+    equal(ns.Incoming.watched, "party1", "the tank is the one being hit")
+    Mock.advance(1.0)
+    Mock.hit("party2")
+    equal(ns.Incoming.watched, "party1", "a second victim does not pull the bar away")
+    Mock.advance(1.0)
+    Mock.hit("party1")
+    Mock.advance(0.2)
+    Mock.hit("player")
+    equal(ns.Incoming.watched, "player", "the one the bar is for comes first once they are hit")
+    -- a unit named by hand is shown and nobody else
+    SlashCmdList.AKFOREVERCOMBATTIMERS("watch party2")
+    equal(ns.Incoming.watched, "party2")
+    Mock.advance(6) -- Stabby's attacker is long gone; the tank is still being hit
+    Mock.hit("party1")
+    equal(ns.Incoming.watched, "party2", "explicit choice: no stand-in")
+    SlashCmdList.AKFOREVERCOMBATTIMERS("watch auto")
+    equal(ns.Incoming.watched, "party1")
+    -- a token that names nobody is not a hit
+    local hits = ns.Diagnostics:Collect().enemy.watching.books
+    Mock.hit("party4")
+    equal(ns.Incoming.books.party4, nil)
+    check(hits.party1 and hits.party2 and hits.player, "a book per unit heard")
 end)
 
 scenario("a steady attacker is learned from the hits and the next one is predicted", function()
@@ -777,7 +1072,7 @@ scenario("an attacker that was held up re-phases its track; the gap is not learn
     near(remaining, 2.0, 0.001, "and the next swing is expected 2.0s after the late one")
 end)
 
-scenario("the timer goes idle when the attacker stops, and resets with a new victim or after combat", function()
+scenario("the timer goes idle when the attacker stops; a new victim has a book of their own; all is reset after combat", function()
     local ns, state = start()
     boar(state)
     Mock.setCombat(true)
@@ -790,15 +1085,20 @@ scenario("the timer goes idle when the attacker stops, and resets with a new vic
     equal((ns.Incoming:GetProgress(Mock.now)), false, "attacker stopped")
 
     Mock.hit("player")
+    Mock.advance(6) -- the boar leaves you be
     state.units.party2 = { id = "tank", name = "Tanky" }
     state.units.targettarget = { id = "tank", name = "Tanky" }
     Mock.fire("UNIT_TARGET", "target")
-    equal(#ns.Incoming.hits, 0, "new victim, fresh model")
+    equal(ns.Incoming.watched, "party2")
+    equal(#ns.Incoming.hits, 0, "new victim, a model of their own")
+    equal(#ns.Incoming.books.player.hits, 5, "yours is kept")
 
     Mock.hit("party2")
+    equal(#ns.Incoming.hits, 1)
     Mock.setCombat(false)
     Mock.advance(4)
     equal(#ns.Incoming.hits, 0, "reset a few seconds after combat")
+    equal(next(ns.Incoming.books), "party2", "only the shown unit's empty book is left"); equal(ns.Incoming.books.player, nil)
 end)
 
 scenario("secret UNIT_COMBAT payloads are counted, not read", function()
@@ -2106,6 +2406,40 @@ scenario("... and it still works in a fight, where the auras are shut to us", fu
     equal(#Mock.errors, 0, "the refused aura lookup is expected, not an error")
 end)
 
+scenario("the report keeps the last casts whose landing was in question: the words each was given, what their units resolved to, and how it ended", function()
+    local ns, state = shaman()
+    state.guids.target = "Creature-0-0-0-0-111-A"
+    state.guids.nameplate2 = "Creature-0-0-0-0-111-Z"
+    Mock.setCombat(true)
+    -- a cast the client said nothing about within the second: the bar stays, and the record says why
+    castFlameShock()
+    Mock.advance(1.5)
+    Mock.fire("UNIT_COMBAT", "target", "WOUND", "", 30, 1) -- a swing, long after
+    Mock.advance(1) -- (and out of the next cast's look back)
+    -- a cast that heard only another mob's word, then its own resist
+    castFlameShock()
+    Mock.fire("UNIT_COMBAT", "nameplate2", "RESIST", "", 0, 4)
+    Mock.fire("UNIT_COMBAT", "target", "RESIST", "", 0, 4)
+    local casts = ns.Dots:Report().landing.casts
+    equal(#casts, 2)
+    equal(casts[1].spell, "flame shock"); equal(casts[1].combat, true)
+    equal(casts[1].outcome, "no word within the second")
+    equal(#casts[1].words, 0)
+    equal(casts[2].outcome, "not landed")
+    equal(#casts[2].words, 2)
+    equal(casts[2].words[1].unit, "nameplate2"); equal(casts[2].words[1].verdict, "another unit")
+    equal(casts[2].words[1].action, "RESIST"); equal(casts[2].words[1].school, 4)
+    equal(casts[2].words[2].verdict, "not landed"); equal(casts[2].words[2].unitKey, "guid")
+    -- only the last twelve are kept
+    for _ = 1, 14 do
+        castFlameShock()
+        Mock.fire("UNIT_COMBAT", "target", "WOUND", "", 40, 4)
+    end
+    casts = ns.Dots:Report().landing.casts
+    equal(#casts, 12)
+    equal(casts[12].outcome, "landed")
+end)
+
 scenario("a Flame Shock the mob resisted draws no bar: the target's own word (UNIT_COMBAT) within a second takes it down; damage of that school marks it landed", function()
     local ns, state = shaman()
     state.guids.target = "Creature-0-0-0-0-111-A"
@@ -2683,6 +3017,152 @@ scenario("a warlock's Bane of Agony - Forever's name for Curse of Agony - gets i
     equal(#Mock.errors, 0)
 end)
 
+scenario("a warlock's Siphon Life has the fourth bar and runs thirty seconds at every rank", function()
+    local RANKS = { 18265, 18879, 18880, 18881 }
+    local names = { [172] = "Corruption" }
+    for _, id in ipairs(RANKS) do names[id] = "Siphon Life" end
+    local ns, state = start({ class = "WARLOCK", spellNames = names })
+    equal(ns.Dots:SlotLabel("DOT4"), "Siphon Life", "the fourth slot, after Corruption, Immolate and Bane of Agony")
+    equal(ns.Dots:SlotLabel("DOT3"), "Bane of Agony", "the other three stay where they were")
+    state.guids.target = "Creature-0-0-0-0-111-A"
+    equal(ns.Dots:Get(4, Mock.now), nil, "nothing before it is cast")
+    for index, id in ipairs(RANKS) do
+        Mock.fireUnit("UNIT_SPELLCAST_SUCCEEDED", "player", "player", "Cast-S" .. index, id)
+        local dot = ns.Dots:Get(4, Mock.now)
+        check(dot, "rank " .. index .. " has a bar")
+        equal(dot.name, "Siphon Life"); equal(dot.total, 30, "rank " .. index .. ": thirty seconds")
+    end
+    equal(ns.Dots:Get(1, Mock.now), nil, "Corruption's bar is not Siphon Life's")
+    -- a list somebody saved keeps what it says: nothing is added behind their back
+    ns.cdb.dots = { "Corruption", "Immolate" }
+    equal(ns.Dots:SlotLabel("DOT4"), nil)
+    -- and a list that names it elsewhere gets the thirty seconds there
+    ns.cdb.dots = { "Siphon Life", "Corruption" }
+    Mock.fireUnit("UNIT_SPELLCAST_SUCCEEDED", "player", "player", "Cast-S9", RANKS[1])
+    equal(ns.Dots:Get(1, Mock.now).total, 30, "a saved list with it in the first slot")
+    equal(#Mock.errors, 0)
+end)
+
+scenario("Siphon Life is a talent: a warlock without it has no empty fourth row, one who learns or casts it gets the row", function()
+    local SIPHON = 18265
+    local names = { [SIPHON] = "Siphon Life", [18881] = "Siphon Life", [172] = "Corruption" }
+    -- the client says: not learned
+    local ns, state = start({ class = "WARLOCK", spellNames = names, knownSpells = {} })
+    equal(ns.Dots:SlotLabel("DOT4"), nil, "no row for a talent the character does not have")
+    equal(ns.Dots:SlotLabel("DOT3"), "Bane of Agony", "the others are not asked about")
+    local asked = state.knownAsked
+    ns.Dots:SlotLabel("DOT4"); ns.Dots:SlotLabel("DOT4")
+    equal(state.knownAsked, asked, "the answer is kept: the layout asks many times a second")
+    -- the talent is taken: the spellbook changes, and the next look finds a higher rank's id just as well
+    state.knownSpells[18881] = true
+    Mock.fire("SPELLS_CHANGED")
+    equal(ns.Dots:SlotLabel("DOT4"), "Siphon Life", "learned: the row is there")
+    -- and unlearned again
+    state.knownSpells[18881] = nil
+    Mock.fire("SPELLS_CHANGED")
+    equal(ns.Dots:SlotLabel("DOT4"), nil)
+    -- a list of your own is never second-guessed
+    ns.cdb.dots = { "Corruption", "Siphon Life" }
+    equal(ns.Dots:SlotLabel("DOT2"), "Siphon Life", "you added it: it has its row")
+    ns.cdb.dots = nil
+
+    -- the client answers a secret: the row stays, and the question is asked again later
+    ns, state = start({ class = "WARLOCK", spellNames = names, knownSpells = {} })
+    state.knownSecret = true
+    Mock.fire("SPELLS_CHANGED")
+    equal(ns.Dots:SlotLabel("DOT4"), "Siphon Life", "it will not say: the row stays")
+    state.knownSecret = false
+    equal(ns.Dots:SlotLabel("DOT4"), nil, "and once it says no, the row goes")
+    -- a cast settles it, whatever the client says
+    state.guids.target = "Creature-0-0-0-0-111-A"
+    Mock.fireUnit("UNIT_SPELLCAST_SUCCEEDED", "player", "player", "Cast-S1", SIPHON)
+    equal(ns.Dots:SlotLabel("DOT4"), "Siphon Life", "it was cast, so it is known")
+    equal(ns.Dots:Get(4, Mock.now).total, 30)
+    Mock.fire("SPELLS_CHANGED")
+    equal(ns.Dots:SlotLabel("DOT4"), "Siphon Life", "a cast outlasts a client that keeps saying no")
+    equal(#Mock.errors, 0)
+end)
+
+scenario("a priest's Devouring Plague has the second bar and runs twenty-four seconds at every rank", function()
+    local RANKS = { 2944, 19276, 19277, 19278, 19279, 19280 }
+    local names = { [589] = "Shadow Word: Pain" }
+    for _, id in ipairs(RANKS) do names[id] = "Devouring Plague" end
+    local ns, state = start({ class = "PRIEST", spellNames = names })
+    equal(ns.Dots:SlotLabel("DOT1"), "Shadow Word: Pain", "the first bar stays Shadow Word: Pain's")
+    equal(ns.Dots:SlotLabel("DOT2"), "Devouring Plague", "the second slot, without asking")
+    state.guids.target = "Creature-0-0-0-0-111-A"
+    Mock.setCombat(true) -- it is only ever cast in a fight: no aura has to teach its length
+    for index, id in ipairs(RANKS) do
+        Mock.fireUnit("UNIT_SPELLCAST_SUCCEEDED", "player", "player", "Cast-D" .. index, id)
+        local dot = ns.Dots:Get(2, Mock.now)
+        check(dot, "rank " .. index .. " has a bar")
+        equal(dot.name, "Devouring Plague"); equal(dot.total, 24, "rank " .. index .. ": twenty-four seconds")
+    end
+    equal(ns.Dots:Get(1, Mock.now), nil, "Shadow Word: Pain's bar is not Devouring Plague's")
+    equal(#Mock.errors, 0)
+end)
+
+scenario("Devouring Plague is not every priest's: one who has not learned it carries no empty second row", function()
+    local names = { [2944] = "Devouring Plague", [19280] = "Devouring Plague", [589] = "Shadow Word: Pain" }
+    local ns, state = start({ class = "PRIEST", spellNames = names, knownSpells = {} })
+    equal(ns.Dots:SlotLabel("DOT2"), nil, "not learned: no row")
+    equal(ns.Dots:SlotLabel("DOT1"), "Shadow Word: Pain", "the other is not asked about")
+    state.knownSpells[19280] = true
+    Mock.fire("SPELLS_CHANGED")
+    equal(ns.Dots:SlotLabel("DOT2"), "Devouring Plague", "learned, at whatever rank: the row is there")
+    state.knownSpells[19280] = nil
+    Mock.fire("SPELLS_CHANGED")
+    equal(ns.Dots:SlotLabel("DOT2"), nil)
+    -- a cast settles it, whatever the client says
+    state.guids.target = "Creature-0-0-0-0-111-A"
+    Mock.fireUnit("UNIT_SPELLCAST_SUCCEEDED", "player", "player", "Cast-D1", 2944)
+    equal(ns.Dots:SlotLabel("DOT2"), "Devouring Plague", "it was cast, so it is known")
+    equal(ns.Dots:Get(2, Mock.now).total, 24)
+    equal(#Mock.errors, 0)
+end)
+
+scenario("a spell nobody listed takes the length you give it: '/fct dot add <spell> <seconds>'", function()
+    local ns, state = start({ class = "SHAMAN", spellNames = { [999] = "Invented Curse", [8050] = "Flame Shock" } })
+    state.guids.target = "Creature-0-0-0-0-111-A"
+    Mock.printed = {}
+    SlashCmdList.AKFOREVERCOMBATTIMERS("dot add Invented Curse")
+    local said = table.concat(Mock.printed, "\n")
+    check(said:find("no duration known yet", 1, true), "without a length it says there is none")
+    check(said:find("/fct dot add Invented Curse <seconds>", 1, true), "and how to give one")
+    Mock.fireUnit("UNIT_SPELLCAST_SUCCEEDED", "player", "player", "Cast-1", 999)
+    equal(ns.Dots:Get(2, Mock.now), nil, "still no bar: nothing was given")
+
+    Mock.printed = {}
+    SlashCmdList.AKFOREVERCOMBATTIMERS("dot add Invented Curse 20")
+    equal(ns.Dots:SlotLabel("DOT2"), "Invented Curse", "the number is not part of the name, and the spell is listed once")
+    equal(ns.Dots:SlotLabel("DOT3"), nil)
+    check(table.concat(Mock.printed, "\n"):find("20 seconds (the length you gave)", 1, true), "the list says whose number it is")
+    Mock.fireUnit("UNIT_SPELLCAST_SUCCEEDED", "player", "player", "Cast-2", 999)
+    equal(ns.Dots:Get(2, Mock.now).total, 20, "a bar of the length given")
+
+    -- your number beats the table's, for a spell that has one
+    SlashCmdList.AKFOREVERCOMBATTIMERS("dot add Flame Shock 15.5")
+    Mock.fireUnit("UNIT_SPELLCAST_SUCCEEDED", "player", "player", "Cast-3", 8050)
+    local slot = ns.Dots:SlotLabel("DOT1") == "Flame Shock" and 1 or 2
+    equal(ns.Dots:Get(slot, Mock.now).total, 15.5)
+    -- adding it again without a number keeps the number; removing the spell forgets it
+    SlashCmdList.AKFOREVERCOMBATTIMERS("dot add Invented Curse")
+    equal(ns.cdb.dotSeconds["invented curse"], 20)
+    SlashCmdList.AKFOREVERCOMBATTIMERS("dot remove Invented Curse")
+    equal(ns.cdb.dotSeconds["invented curse"], nil)
+    -- a length that is no length is refused and changes nothing
+    Mock.printed = {}
+    SlashCmdList.AKFOREVERCOMBATTIMERS("dot add Invented Curse 0")
+    check(table.concat(Mock.printed, "\n"):find("usage: /fct dot", 1, true), "usage")
+    equal(ns.Dots:IsTracked("invented curse"), false)
+    -- reset: the class's own list, and the table's numbers
+    SlashCmdList.AKFOREVERCOMBATTIMERS("dot reset")
+    equal(ns.cdb.dotSeconds, nil)
+    Mock.fireUnit("UNIT_SPELLCAST_SUCCEEDED", "player", "player", "Cast-4", 8050)
+    equal(ns.Dots:Get(1, Mock.now).total, 12, "Flame Shock runs the table's twelve again")
+    equal(#Mock.errors, 0)
+end)
+
 scenario("a finisher DoT is timed by the points that bought it - secret length and all", function()
     local ns, state = rogue({ comboPoints = 3 })
     state.guids.target = "Creature-0-0-0-0-111-A"
@@ -2791,6 +3271,178 @@ scenario("Revenge opens on a block, a dodge or a parry - anything you turned asi
         Mock.advance(6)
     end
     equal(ns.Reactive.stats.opened, 3)
+end)
+
+-- Field report 2026-12-10: "i don't have revenge trained and not in def stance and getting the proc for it".
+-- A window is for an ability you can press: learned, and in the stance it asks for.
+local REVENGE, BATTLE, DEFENSIVE = 6572, 2457, 71
+local STANCES = { { id = BATTLE, name = "Battle Stance" }, { id = DEFENSIVE, name = "Defensive Stance" } }
+
+scenario("Revenge not learned: a block opens nothing and the bar takes no row - until it is learned", function()
+    local ns, state = start({ class = "WARRIOR", spellbook = { Overpower = OVERPOWER } })
+    equal(ns.Reactive:SlotLabel("REACT1"), "Overpower")
+    equal(ns.Reactive:SlotLabel("REACT2"), nil, "no row for an ability the character has yet to learn")
+    ns.Bars:Update()
+    equal(ns.Bars.HasRow("REACT2"), false)
+    for _, action in ipairs({ "BLOCK", "DODGE", "PARRY" }) do
+        Mock.hit("player", action)
+        equal(ns.Reactive:Get(2, Mock.now), nil, "nothing opens on " .. action)
+    end
+    equal(ns.Reactive.stats.opened, 0)
+    equal(ns.Reactive.gates.notLearned, 3)
+    equal(ns.Reactive:Report().known.revenge, "not found by name")
+    Mock.hit("target", "DODGE")
+    check(ns.Reactive:Get(1, Mock.now), "Overpower, which is learned, opens as ever")
+
+    state.spellbook.Revenge = REVENGE -- the trainer
+    Mock.fire("SPELLS_CHANGED")
+    equal(ns.Reactive:SlotLabel("REACT2"), "Revenge", "learned: the row comes in")
+    Mock.hit("player", "BLOCK")
+    check(ns.Reactive:Get(2, Mock.now), "and a block opens it")
+end)
+
+scenario("a spell the book lists but the character has not learned is not learned either", function()
+    local ns = start({ class = "WARRIOR", notKnown = { [REVENGE] = true } })
+    equal(ns.Reactive:SlotLabel("REACT2"), nil)
+    Mock.hit("player", "BLOCK")
+    equal(ns.Reactive:Get(2, Mock.now), nil)
+    equal(ns.Reactive:Report().known.revenge, "found by name, known: false")
+    equal(ns.Reactive:Report().known.overpower, "found by name, known: true")
+end)
+
+scenario("a list of your own keeps its row for an ability not learned - but still opens nothing for it", function()
+    local ns = start({ class = "ROGUE", spellbook = { Riposte = RIPOSTE } })
+    SlashCmdList.AKFOREVERCOMBATTIMERS("react add Revenge")
+    equal(ns.Reactive:SlotLabel("REACT2"), "Revenge", "what you added has its row")
+    Mock.hit("player", "DODGE")
+    equal(ns.Reactive:Get(2, Mock.now), nil)
+    equal(ns.Reactive.gates.notLearned, 1)
+end)
+
+scenario("using an ability the client called not learned proves you have it", function()
+    local ns = start({ class = "WARRIOR", spellbook = { Overpower = OVERPOWER }, spellNames = { [REVENGE] = "Revenge" } })
+    equal(ns.Reactive:SlotLabel("REACT2"), nil)
+    Mock.fireUnit("UNIT_SPELLCAST_SUCCEEDED", "player", "player", "Cast-1", REVENGE)
+    equal(ns.Reactive:SlotLabel("REACT2"), "Revenge", "the cast is the proof")
+    Mock.hit("player", "PARRY")
+    check(ns.Reactive:Get(2, Mock.now), "and from here on a parry opens it")
+end)
+
+scenario("a client that will not say what you have learned holds nothing back", function()
+    local ns, state = start({ class = "WARRIOR", notKnown = { [REVENGE] = true } }, function(state) state.knownSecret = true end)
+    equal(ns.Reactive:SlotLabel("REACT2"), "Revenge")
+    Mock.hit("player", "BLOCK")
+    check(ns.Reactive:Get(2, Mock.now), "open, as before the question existed")
+    equal(ns.Reactive:Report().known.revenge, "found by name, known: secret", "the secret is named, never looked at")
+    ns = start({ class = "WARRIOR", noSpellInfo = true })
+    Mock.hit("player", "BLOCK")
+    check(ns.Reactive:Get(2, Mock.now), "a client without the call: open")
+    equal(ns.Reactive:Report().known.revenge, "no such call")
+end)
+
+scenario("Revenge asks for Defensive Stance: a block in Battle Stance opens nothing, in Defensive Stance it does", function()
+    local ns = start({ class = "WARRIOR", stances = STANCES, stance = 1 })
+    equal(ns.Reactive:SlotLabel("REACT2"), "Revenge", "learned, so the row is there in any stance")
+    for _, action in ipairs({ "BLOCK", "DODGE", "PARRY" }) do
+        Mock.hit("player", action)
+        equal(ns.Reactive:Get(2, Mock.now), nil, "Battle Stance: nothing on " .. action)
+    end
+    equal(ns.Reactive.gates.wrongStance, 3)
+
+    Mock.stance(2)
+    Mock.hit("player", "BLOCK")
+    check(ns.Reactive:Get(2, Mock.now), "Defensive Stance: open")
+    equal(ns.Reactive:Report().stance.name, "defensive stance")
+    equal(ns.Reactive:Report().stance.said, "plain")
+end)
+
+-- The user, 2026-12-10, asked whether Overpower needs Battle Stance on Forever: "Yes, Battle only".
+scenario("Overpower asks for Battle Stance: a target dodge in Defensive or Berserker Stance opens nothing", function()
+    local BERSERKER = 2458
+    local three = { STANCES[1], STANCES[2], { id = BERSERKER, name = "Berserker Stance" } }
+    local ns = start({ class = "WARRIOR", stances = three, stance = 1 })
+    Mock.hit("target", "DODGE")
+    check(ns.Reactive:Get(1, Mock.now), "Battle Stance: open")
+    Mock.stance(3)
+    equal(ns.Reactive:Get(1, Mock.now), nil, "leaving Battle Stance shuts it")
+    equal(ns.Reactive.gates.shutByStance, 1)
+    for index = 2, 3 do
+        Mock.stance(index)
+        Mock.hit("target", "DODGE")
+        equal(ns.Reactive:Get(1, Mock.now), nil, three[index].name .. ": nothing")
+    end
+    equal(ns.Reactive.gates.wrongStance, 2)
+    equal(ns.Reactive.stats.notYours, 0, "held back by the stance, not judged somebody else's")
+    Mock.stance(1)
+    Mock.hit("target", "DODGE")
+    check(ns.Reactive:Get(1, Mock.now), "back in Battle Stance: open again")
+end)
+
+scenario("each stance rule is its own: Revenge used in Battle Stance drops Revenge's rule, not Overpower's", function()
+    local ns = start({ class = "WARRIOR", stances = STANCES, stance = 1, spellNames = { [REVENGE] = "Revenge" } })
+    Mock.fireUnit("UNIT_SPELLCAST_SUCCEEDED", "player", "player", "Cast-1", REVENGE)
+    equal(ns.Reactive.gates.stanceDisproved, 1)
+    Mock.stance(2)
+    Mock.hit("target", "DODGE")
+    equal(ns.Reactive:Get(1, Mock.now), nil, "Overpower still asks for Battle Stance")
+end)
+
+scenario("no stance at all is not Defensive Stance", function()
+    local ns = start({ class = "WARRIOR", stances = STANCES, stance = 0 })
+    Mock.hit("player", "BLOCK")
+    equal(ns.Reactive:Get(2, Mock.now), nil)
+end)
+
+scenario("leaving Defensive Stance shuts an open Revenge window, and coming back does not reopen it", function()
+    local ns = start({ class = "WARRIOR", stances = STANCES, stance = 2 })
+    Mock.hit("player", "BLOCK")
+    check(ns.Reactive:Get(2, Mock.now), "open")
+    Mock.stance(1)
+    equal(ns.Reactive:Get(2, Mock.now), nil, "you cannot press it from Battle Stance")
+    equal(ns.Reactive.gates.shutByStance, 1)
+    Mock.stance(2)
+    equal(ns.Reactive:Get(2, Mock.now), nil)
+    equal(ns.Reactive.stats.expired, 0, "shut, not run out")
+end)
+
+scenario("a stance the client hides in a fight: the last one it named stands until the stance changes, then nothing is held back", function()
+    local ns, state = start({ class = "WARRIOR", stances = STANCES, stance = 1 })
+    state.stanceSecret = true
+    Mock.hit("player", "BLOCK")
+    equal(ns.Reactive:Get(2, Mock.now), nil, "Battle Stance was the last word, and no change since")
+    equal(ns.Reactive.gates.wrongStance, 1)
+
+    Mock.stance(2) -- a change the client will not describe
+    Mock.hit("player", "BLOCK")
+    check(ns.Reactive:Get(2, Mock.now), "the last word is out of date: open rather than wrongly shut")
+    equal(ns.Reactive.gates.stanceUnread, 1)
+    equal(ns.Reactive:Report().stance.said, "secret")
+    equal(#Mock.errors, 0, Mock.errors[1])
+end)
+
+scenario("a client hiding the stance from the first moment holds nothing back", function()
+    local ns = start({ class = "WARRIOR", stances = STANCES, stance = 1 }, function(state) state.stanceSecret = true end)
+    Mock.hit("player", "BLOCK")
+    check(ns.Reactive:Get(2, Mock.now), "never named: open")
+end)
+
+scenario("Revenge used outside Defensive Stance proves the stance rule wrong on this client: it is dropped", function()
+    local ns = start({ class = "WARRIOR", stances = STANCES, stance = 1, spellNames = { [REVENGE] = "Revenge" } })
+    Mock.hit("player", "BLOCK")
+    equal(ns.Reactive:Get(2, Mock.now), nil, "held back by the rule")
+    Mock.fireUnit("UNIT_SPELLCAST_SUCCEEDED", "player", "player", "Cast-1", REVENGE)
+    equal(ns.Reactive.gates.stanceDisproved, 1)
+    Mock.hit("player", "BLOCK")
+    check(ns.Reactive:Get(2, Mock.now), "the game let you: the rule goes")
+    equal(ns.Reactive:Report().stance.ruleDropped[1], "revenge")
+
+    -- used IN the stance, the rule stands
+    ns = start({ class = "WARRIOR", stances = STANCES, stance = 2, spellNames = { [REVENGE] = "Revenge" } })
+    Mock.fireUnit("UNIT_SPELLCAST_SUCCEEDED", "player", "player", "Cast-1", REVENGE)
+    Mock.stance(1)
+    Mock.hit("player", "BLOCK")
+    equal(ns.Reactive:Get(2, Mock.now), nil)
+    equal(ns.Reactive.gates.stanceDisproved, 0)
 end)
 
 -- Nightfall. The user, 2026-11-20: "FCT needs to show nightfall procs like it does for overpower". The proc
@@ -3218,6 +3870,50 @@ scenario("a cold login: no name when the addon loads; the profile is bound at PL
         keys[#keys + 1] = key
     end
     equal(#keys, 1, "one profile and no 'Unknown - TestRealm': " .. table.concat(keys, ", "))
+end)
+
+scenario("the game names no realm: the character keeps the profile it has, a profile begun under the first name alone is folded into it, and the surname is never taken for a realm", function()
+    -- the long-standing profile, the stray the days without a realm began, and another character
+    local db = { chars = {
+        ["Purrdee Bubson - TestRealm"] = { options = { fromOld = "old" }, place = { x = 1 } },
+        ["Purrdee - Bubson"] = { options = { fromOld = "stray", fromStray = "stray" }, place = { x = 2, y = 2 } },
+        ["Stabby Bubson - TestRealm"] = { options = { other = true } },
+    } }
+    local function asBubson(s) s.surname = "Bubson"; s.build70170 = true end
+    local ns = start({ db = db, noRealm = true }, asBubson)
+    equal(ns.characterKey, "Purrdee Bubson - TestRealm")
+    equal(ns.cdb, db.chars["Purrdee Bubson - TestRealm"])
+    equal(ns.cdb.options.fromOld, "old", "the long-standing profile wins")
+    equal(ns.cdb.options.fromStray, "stray", "what was set in the days without a realm fills its gaps")
+    equal(ns.cdb.place.x, 1); equal(ns.cdb.place.y, 2)
+    equal(db.chars["Purrdee - Bubson"], nil, "the stray is gone")
+    equal(db.chars["Stabby Bubson - TestRealm"].options.other, true, "another character's profile is left alone")
+    local logged
+    for _, entry in ipairs(ns.sessionLog) do
+        if entry.k == "profile" then
+            logged = entry.d
+        end
+    end
+    check(logged and logged.realm == false and logged.adopted[1] == "Purrdee - Bubson", "the report says there was no realm, and what was folded")
+
+    -- a character begun in those days has only the stray: it becomes the profile, under first and last name
+    db = { chars = { ["Purrdee - Bubson"] = { options = { fromStray = "stray" } } } }
+    ns = start({ db = db, noRealm = true }, asBubson)
+    equal(ns.characterKey, "Purrdee Bubson")
+    equal(ns.cdb.options.fromStray, "stray"); equal(db.chars["Purrdee - Bubson"], nil)
+    -- no realm again the next day: the same profile, nothing new beside it
+    ns = start({ db = db, noRealm = true }, asBubson)
+    equal(ns.characterKey, "Purrdee Bubson")
+    equal(ns.cdb.options.fromStray, "stray")
+    -- the realm is named again: the profile goes under the full key, and is still the only one
+    ns = start({ db = db }, asBubson)
+    equal(ns.characterKey, "Purrdee Bubson - TestRealm")
+    equal(ns.cdb.options.fromStray, "stray"); equal(db.chars["Purrdee Bubson"], nil)
+    local count = 0
+    for _ in pairs(db.chars) do
+        count = count + 1
+    end
+    equal(count, 1, "one name, one profile")
 end)
 
 scenario("profiles under older spellings are adopted once: this profile keeps its values, the others fill its gaps and go", function()
@@ -4015,6 +4711,204 @@ scenario("Well Fed: the food's use spell names Well Fed when the eating buff's o
     Mock.buff(EATING, "Food", 18) -- (the mock's own cast event carries the eating buff's id)
     check(not ns.Food:InUse(), "an old cast is not asked: silent words, no bar")
     Mock.unbuff(EATING)
+    equal(#Mock.errors, 0, Mock.errors[1])
+end)
+
+------------------------------------------------------------------------
+-- Cooldown bars: Shank
+------------------------------------------------------------------------
+local SHANK, SHANK2, PREPARATION = 1329283, 1329549, 14185
+
+local function shanker(options)
+    options = options or {}
+    options.class = "ROGUE"
+    options.spellNames = { [SHANK] = "Shank", [SHANK2] = "Shank", [PREPARATION] = "Preparation", [1752] = "Sinister Strike" }
+    if options.spellbook == nil then
+        options.spellbook = { Shank = SHANK, Riposte = 14251 }
+    end
+    return start(options)
+end
+
+local function shank(id)
+    Mock.fireUnit("UNIT_SPELLCAST_SUCCEEDED", "player", "player", "Cast-K", id or SHANK)
+end
+
+scenario("a rogue's Shank has a cooldown bar: ten seconds from the cast, filling until it can be pressed again", function()
+    local ns = shanker()
+    equal(ns.Cooldowns:SlotLabel("CD1"), "Shank", "a rogue who has Shank gets the row without asking")
+    equal(ns.Cooldowns:SlotLabel("CD2"), nil, "and no second one")
+    equal(ns.Cooldowns:Get(1, Mock.now), nil, "nothing before it is used")
+    Mock.setCombat(true) -- nothing in here reads anything a fight hides
+    shank()
+    local cooldown = ns.Cooldowns:Get(1, Mock.now)
+    check(cooldown, "the cast starts it")
+    equal(cooldown.name, "Shank"); equal(cooldown.total, 10)
+    ns.Bars:Update()
+    local bar = ns.Bars.bars.CD1
+    equal(bar:IsShown(), true); equal(bar.slotted, true, "a row of its own")
+    equal(string.format("%.2f", Mock.barFraction(bar.status)), "0.00", "empty the moment it is used")
+    Mock.advance(4); ns.Bars:Update()
+    equal(string.format("%.2f", Mock.barFraction(bar.status)), "0.40", "it FILLS: four of ten seconds gone")
+    equal(bar.time:GetText(), "6.0", "and says how long is left")
+    Mock.advance(6.01)
+    equal(ns.Cooldowns:Get(1, Mock.now), nil, "over: ready again")
+    -- the second rank is the same ability
+    shank(SHANK2)
+    equal(ns.Cooldowns:Get(1, Mock.now).total, 10)
+    -- another ability starts nothing
+    Mock.advance(11)
+    Mock.fireUnit("UNIT_SPELLCAST_SUCCEEDED", "player", "player", "Cast-S", 1752)
+    equal(ns.Cooldowns:Get(1, Mock.now), nil)
+    equal(#Mock.errors, 0, Mock.errors[1])
+end)
+
+scenario("Preparation finishes Shank's cooldown, and the quick Shank after it teaches nothing", function()
+    local ns = shanker()
+    shank()
+    Mock.advance(3)
+    Mock.fireUnit("UNIT_SPELLCAST_SUCCEEDED", "player", "player", "Cast-P", PREPARATION)
+    equal(ns.Cooldowns:Get(1, Mock.now), nil, "ready at once")
+    Mock.advance(2.5)
+    shank()
+    equal(ns.Cooldowns:Get(1, Mock.now).total, 10, "five and a half seconds between two Shanks, but Preparation came between")
+    equal(ns.cdb.cooldownLearned, nil)
+    equal(ns.Cooldowns.stats.finishedEarly, 1)
+    equal(#Mock.errors, 0, Mock.errors[1])
+end)
+
+scenario("a Shank sooner than the bar said proves a shorter cooldown (Flash of Steel): the bar runs on it from then on", function()
+    local ns = shanker()
+    shank()
+    Mock.advance(7.6)
+    check(ns.Cooldowns:Get(1, Mock.now), "the bar still says 2.4 seconds")
+    shank() -- yet the game let it through
+    near(ns.Cooldowns:Get(1, Mock.now).total, 7.6, 0.001, "so the cooldown is no longer than that")
+    near(ns.cdb.cooldownLearned.shank, 7.6, 0.001, "kept for this character")
+    Mock.advance(7.52)
+    shank()
+    near(ns.Cooldowns:Get(1, Mock.now).total, 7.52, 0.001, "a quicker press yet tightens it")
+    Mock.advance(9)
+    shank()
+    near(ns.Cooldowns:Get(1, Mock.now).total, 7.52, 0.001, "a slow press loosens nothing")
+    -- two events for one press are no cooldown of a tenth of a second
+    Mock.advance(0.1)
+    shank()
+    near(ns.cdb.cooldownLearned.shank, 7.52, 0.001)
+    -- a new session starts from what was learned
+    Mock.printed = {}
+    SlashCmdList.AKFOREVERCOMBATTIMERS("cd")
+    check(table.concat(Mock.printed, "\n"):find("7.52 seconds (learned", 1, true), table.concat(Mock.printed, "\n"))
+    equal(#Mock.errors, 0, Mock.errors[1])
+end)
+
+scenario("the game's own cooldown answer, where it gives a plain one, sets the bar straight; a secret or the global cooldown changes nothing", function()
+    local ns, state = shanker()
+    -- in a fight: secret
+    state.cooldownsSecret = true
+    shank()
+    Mock.fire("SPELL_UPDATE_COOLDOWN")
+    equal(ns.Cooldowns:Get(1, Mock.now).total, 10, "a secret is not looked at")
+    check(ns.Cooldowns.stats.clientSecret > 0, "and is counted for the report")
+    Mock.advance(11)
+    -- the answer is only the global cooldown (it came before the spell's own): nothing
+    state.cooldownsSecret = false
+    shank()
+    state.cooldowns = { [SHANK] = { startTime = Mock.now, duration = 1 } }
+    Mock.fire("SPELL_UPDATE_COOLDOWN")
+    equal(ns.Cooldowns:Get(1, Mock.now).total, 10)
+    -- the spell's own, plain: 7.5 seconds with the talent
+    state.cooldowns = { [SHANK] = { startTime = Mock.now, duration = 7.5 } }
+    Mock.fire("SPELL_UPDATE_COOLDOWN")
+    equal(ns.Cooldowns:Get(1, Mock.now).total, 7.5, "the game's word")
+    equal(ns.cdb.cooldownLearned.shank, 7.5, "kept")
+    Mock.advance(7.51)
+    equal(ns.Cooldowns:Get(1, Mock.now), nil)
+    -- an answer about an older use of it is not about the one on the bar
+    state.cooldowns = { [SHANK] = { startTime = Mock.now - 30, duration = 20 } }
+    shank()
+    equal(ns.Cooldowns:Get(1, Mock.now).total, 7.5)
+    -- a client without the call at all
+    ns = shanker({ noSpellCooldown = true })
+    shank()
+    equal(ns.Cooldowns:Get(1, Mock.now).total, 10)
+    equal(#Mock.errors, 0, Mock.errors[1])
+end)
+
+scenario("no Shank bar for a rogue who has not learned Shank; using it settles the question", function()
+    local ns, state = shanker({ spellbook = { Riposte = 14251 } }) -- the spellbook has no Shank
+    equal(ns.Cooldowns:SlotLabel("CD1"), nil, "not learned: no row")
+    ns.Bars:Update()
+    equal(ns.Bars.bars.CD1:IsShown(), false)
+    equal(ns.Bars.bars.CD1.slotted, false, "nor a place in the block")
+    local asked = state.spellbookAsked
+    check(asked and asked > 0, "the spellbook was asked")
+    ns.Cooldowns:SlotLabel("CD1"); ns.Cooldowns:SlotLabel("CD1")
+    equal(state.spellbookAsked, asked, "the answer is kept: the layout asks many times a second")
+    state.spellbook.Shank = SHANK
+    Mock.fire("SPELLS_CHANGED")
+    equal(ns.Cooldowns:SlotLabel("CD1"), "Shank", "trained: the row is there")
+    -- the book lists it, the client says it is not known
+    ns = shanker({ notKnown = { [SHANK] = true } })
+    equal(ns.Cooldowns:SlotLabel("CD1"), nil)
+    shank()
+    equal(ns.Cooldowns:SlotLabel("CD1"), "Shank", "it was used, so it is known")
+    equal(ns.Cooldowns:Get(1, Mock.now).total, 10)
+    -- a list of your own is left as you made it
+    ns = shanker({ spellbook = {} })
+    SlashCmdList.AKFOREVERCOMBATTIMERS("cd add Shank")
+    equal(ns.Cooldowns:SlotLabel("CD1"), "Shank")
+    -- another class has no cooldown row
+    ns = start({ class = "WARRIOR" })
+    equal(ns.Cooldowns:SlotLabel("CD1"), nil)
+    equal(#Mock.errors, 0, Mock.errors[1])
+end)
+
+scenario("'/fct cd': any ability with the length you give it, two bars at most, remove and reset", function()
+    local ns, state = shanker()
+    ns.cdb.cooldowns = nil
+    Mock.printed = {}
+    SlashCmdList.AKFOREVERCOMBATTIMERS("cd add Sinister Strike")
+    local said = table.concat(Mock.printed, "\n")
+    check(said:find("no length known", 1, true) and said:find("/fct cd add Sinister Strike <seconds>", 1, true), said)
+    equal(ns.Cooldowns:SlotLabel("CD2"), "Sinister Strike", "added behind the class's own")
+    Mock.fireUnit("UNIT_SPELLCAST_SUCCEEDED", "player", "player", "Cast-S", 1752)
+    equal(ns.Cooldowns:Get(2, Mock.now), nil, "no length, no bar")
+    SlashCmdList.AKFOREVERCOMBATTIMERS("cd add Sinister Strike 20")
+    equal(ns.Cooldowns:SlotLabel("CD2"), "Sinister Strike", "listed once, the number is not part of the name")
+    Mock.fireUnit("UNIT_SPELLCAST_SUCCEEDED", "player", "player", "Cast-S", 1752)
+    equal(ns.Cooldowns:Get(2, Mock.now).total, 20)
+    -- your number is the last word: neither a quick second use nor the game overrules it
+    SlashCmdList.AKFOREVERCOMBATTIMERS("cd add Shank 8")
+    shank(); Mock.advance(6); shank()
+    equal(ns.Cooldowns:Get(2, Mock.now).total, 8, "Shank moved behind, with eight seconds")
+    state.cooldowns = { [SHANK] = { startTime = Mock.now, duration = 7.5 } }
+    Mock.fire("SPELL_UPDATE_COOLDOWN")
+    equal(ns.Cooldowns:Get(2, Mock.now).total, 8, "the game's answer does not overrule what you said")
+    equal(ns.cdb.cooldownLearned, nil)
+    state.cooldowns = nil
+    -- full
+    Mock.printed = {}
+    SlashCmdList.AKFOREVERCOMBATTIMERS("cd add Kick 10")
+    check(table.concat(Mock.printed, "\n"):find("already 2 cooldowns", 1, true), "two bars and no more")
+    equal(#ns.cdb.cooldowns, 2)
+    -- a length that is none
+    Mock.printed = {}
+    SlashCmdList.AKFOREVERCOMBATTIMERS("cd add Shank 0")
+    check(table.concat(Mock.printed, "\n"):find("usage: /fct cd", 1, true), "usage")
+    -- remove takes the bar and the length with it
+    SlashCmdList.AKFOREVERCOMBATTIMERS("cd remove Shank")
+    equal(ns.cdb.cooldownSeconds.shank, nil)
+    equal(ns.Cooldowns:IsTracked("shank"), false)
+    -- reset: the class's own list and the table's ten seconds
+    SlashCmdList.AKFOREVERCOMBATTIMERS("cd reset")
+    equal(ns.Cooldowns:SlotLabel("CD1"), "Shank")
+    Mock.advance(30); shank()
+    equal(ns.Cooldowns:Get(1, Mock.now).total, 10)
+    -- the bar is a bar like any other: '/fct bar shank never' reaches it
+    equal(ns.BarSettings:Resolve("shank"), "CD1"); equal(ns.BarSettings:Resolve("cd2"), "CD2")
+    -- and the report carries it
+    local report = ns.Diagnostics:Collect().cooldowns
+    equal(report.tracked[1], "Shank"); check(report.stats.started > 0)
     equal(#Mock.errors, 0, Mock.errors[1])
 end)
 

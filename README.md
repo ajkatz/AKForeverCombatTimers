@@ -24,7 +24,8 @@ Swing timers and cast bars for **World of Warcraft: Forever** (Interface `16001`
   up where it stands, its wait first, and the half second never runs before the cooldown is up nor before
   the switch-on itself.
 - **The enemy's swings** - a bar counting down to the next hit on you, or on the tank your
-  target is attacking, or on the friendly you have targeted as a healer.
+  target is attacking, or on the friendly you have targeted as a healer - and when nobody is hitting that
+  one, on whoever in the group is being hit. A change of target throws nothing away.
 - **Cast bars** (v0.3) - the target's cast on top of the block, your own cast at the bottom: spell
   icon, name, seconds left. Blizzard's two cast bars are switched off once ours has proven it works.
 - **Interrupts** (v0.5.5) - when somebody stops a cast (your target's, or a mob yours), the cast bar holds
@@ -124,6 +125,7 @@ On first login the bars are unlocked: drag the blue area, then `/fct lock`.
 | `/fct show always` / `combat` | when the bars are visible (default: in combat or while a swing runs) |
 | `/fct enemy` | toggle the incoming-hit bar |
 | `/fct watch auto` / `focus` / `party2` ... | whose incoming hits to time (default: auto) |
+| `/fct swing` | what the swing bars have measured: hidden speed changes guessed, and what a cast does to the swing after it |
 | `/fct casts on` / `off`, `casts player on|off`, `casts target on|off` | the cast bars (default: both on) |
 | `/fct casts blizzard show` / `hide` | Blizzard's own cast bars (default: hidden once ours has shown a cast; `show` puts them straight back) |
 | `/fct interrupts on` / `off`, `interrupts test` | an interrupt held on the cast bar (default: on); `test` shows one on the target's bar |
@@ -202,9 +204,15 @@ Sting, Shadow Word: Pain and so on. One bar each, up to four, ordered and sized 
 ```
 /fct dot                     what has a bar, and how long each one is believed to run
 /fct dot add Flame Shock     give a spell a bar
+/fct dot add Some Curse 20   a spell the addon does not list, with the seconds it runs
 /fct dot remove Flame Shock  take it away
 /fct dot reset               back to the defaults for your class
 ```
+
+A spell that is on no list needs its length from somewhere. A readable aura teaches it - but only out of a
+fight, and a DoT that is only ever cast in one (a priest's Devouring Plague had no bar for that reason, until
+it was listed) never shows one. So you can say it yourself: the number after the name. Your number is the
+last word on that spell until you remove it.
 
 **These are the one kind of timer that works properly in a fight**, and it is worth saying why. A buff of
 yours cannot be found in combat at all on this client - the aura lookup returns nothing and the instance
@@ -244,6 +252,30 @@ landed; a swing or another school at the same moment says nothing, and a word a 
 spell's. Bleeds (Rend, Rupture, Rip) are physical like a white swing, so their miss cannot be told apart and
 nothing is waited for.
 
+## Cooldown bars
+
+How long until an ability can be pressed again - first of all a rogue's **Shank**: the bar fills over its
+ten seconds and is full when Shank is ready.
+
+```
+/fct cd                   what has a bar, and the length in use
+/fct cd add Kick 10       any other ability, with its cooldown in seconds (two bars at most)
+/fct cd remove Kick       take it away
+/fct cd reset             back to your class's own, and forget what was learned
+/fct bar shank never      switch the Shank bar off
+```
+
+The game's own cooldown answer is secret in a fight, so the bar stands on your casts, like the DoT bars: a
+cast plus a known length. Preparation finishes Shank's cooldown, and its cast is heard. What a talent takes
+off (Flash of Steel, up to 2.5 seconds) cannot be read in a fight - but an ability cannot be used before its
+cooldown is over, so **a second use sooner than the bar said proves the shorter cooldown**. The shortest gap
+seen is kept per character and the bar runs on it from then on; the first talented Shank still shows ten
+seconds. Out of a fight, a plain answer from the game sets the bar straight. A length you gave yourself
+(`/fct cd add Shank 7.5`) overrules both. The row is only there for a rogue who has learned Shank.
+
+*New and not yet checked in the game.* `/fct diag` records what the game said (`cooldowns.known`,
+`cooldowns.stats`: answers plain / secret / none).
+
 ## Reactive windows
 
 How long you still have to press **Overpower, Revenge, Mongoose Bite, Counterattack or Riposte** - the
@@ -271,6 +303,13 @@ owns the swing timers: `PLAYER_SWING` fires the instant a swing lands, and your 
 `UNIT_SPELLCAST_SUCCEEDED`. A target dodge within 0.4s of either is yours; anything else is counted as
 somebody else's in `/fct react` rather than shown. Nothing else in the game is placed to make that call.
 
+**Only what you can press.** A window opens for an ability you have learned (the game finds a spell by
+name only in your own spellbook), Revenge only in Defensive Stance and Overpower only in Battle Stance -
+a block in Battle Stance opens no Revenge, and leaving the stance shuts an open window. Your class's bar for an ability you have yet
+to learn takes no row until you learn it. Where the game will not say what you know or which stance you
+are in, nothing is held back, and using the ability overrules either answer. *New and not yet seen in the
+game:* `/fct diag` records what the client said (`reactive.known`, `reactive.stance`, `reactive.gates`).
+
 **Nightfall is a proc, not a dodge.** It is a buff (Shadow Trance), and buffs cannot be read in a fight -
 but what it does can: while it is up, Shadow Bolt's cast time reads zero. So whenever your auras change
 the addon asks "is Shadow Bolt instant?": yes opens the bar (ten seconds, counted from that moment), no
@@ -294,19 +333,31 @@ Diagnostics.lua  /fct diag -> AKForeverCombatTimersDB.diag (measurements, errors
 duration and type (`Enum.PlayerSwingType`: MainHand / OffHand / Ranged), and
 `PLAYER_SWING_RANGE_UPDATE` says when the target is out of reach. Blizzard's own bar is
 plain `GetTime()` arithmetic on that event, and so is this one. When `UNIT_ATTACK_SPEED`
-fires, the rest of a running swing is rescaled by new/old speed.
+fires, the rest of a running swing is rescaled by new/old speed. In a fight the new speed is a secret
+(measured 2026-12-06), so it is taken from what earlier swings showed: a change heard between two swings,
+and the second announced with another duration, is a sample of "from this pace to that one", kept per
+character; the change seen most often at the current pace is the guess, and the next swing scores it
+(`player.paces` in `/fct diag`). A melee swing that is due and has not come holds the bar full ("ready"):
+late swings were measured in steps of half a second. What a cast with a cast time does to the swing after
+it is not known yet - each cast is recorded against the swings around it (`player.castSwings`, `/fct swing`).
 
 **The enemy's swings.** There is no swing API for other units, the combat log is restricted
 for addons, and `UnitAttackSpeed(target)` is secret whenever unit stats are restricted. What
 the client still announces is `UNIT_COMBAT`: *this unit was hit / dodged / parried / blocked
 / missed*, with the damage school. It names the victim, never the attacker, so the timer
-follows **hits landing on one watched unit**:
+follows **hits landing on a unit**. Every unit that can be heard has a book of its own (you, your pet,
+the group, a friend you target, and your enemy's victim under the token `targettarget` - so nobody has
+to say who that victim is), and the bar shows one:
 
-| You have targeted | Watched unit |
+| You have targeted | The bar is for |
 |---|---|
-| a hostile | whoever it is attacking - you, your pet, or a group member |
+| a hostile | whoever it is attacking - you, your pet, a group member, else "its victim" |
 | a friendly | that friendly (healer watching the tank) |
 | nothing | you |
+
+When nobody is hitting that unit, the bar shows whoever in the group is being hit (the one already shown
+while that lasts, else the one hit last). A change of target wipes nothing; all books are cleared a few
+seconds after the fight.
 
 The swing interval is the median gap between recent hits (0.7-6s, hits within 0.25s count
 as one). Confidence falls as the rhythm gets irregular - several attackers on one victim,

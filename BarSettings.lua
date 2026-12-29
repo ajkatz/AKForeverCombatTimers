@@ -27,13 +27,14 @@ local BarSettings = {}
 ns.BarSettings = BarSettings
 
 BarSettings.KEYS = { "TCAST", "ENEMY", "MH", "OH", "RG", "BUFF",
-    "DOT1", "DOT2", "DOT3", "DOT4", "REACT1", "REACT2", "REACT3", "PLAINS", "RESTED", "FED", "CAST" }
+    "DOT1", "DOT2", "DOT3", "DOT4", "REACT1", "REACT2", "REACT3", "CD1", "CD2", "PLAINS", "RESTED", "FED", "CAST" }
 BarSettings.LABELS = {
     TCAST = "Target cast", ENEMY = "Incoming hit", MH = "Main hand", OH = "Off hand", RG = "Ranged",
     BUFF = "Buff", PLAINS = "Plainsrunning", RESTED = "Well Rested", FED = "Well Fed", CAST = "Your cast",
     -- only ever seen on an empty row: an active one wears the spell's own name
     DOT1 = "DoT 1", DOT2 = "DoT 2", DOT3 = "DoT 3", DOT4 = "DoT 4",
     REACT1 = "Reactive 1", REACT2 = "Reactive 2", REACT3 = "Reactive 3",
+    CD1 = "Cooldown 1", CD2 = "Cooldown 2",
 }
 BarSettings.MODES = { "always", "used", "never" }
 BarSettings.MODE_LABELS = { always = "Always", used = "When used", never = "Never" }
@@ -43,7 +44,7 @@ BarSettings.GROWS = { "down", "up" }
 -- bars rather than with the two things the enemy is doing to you.
 BarSettings.GROUPS = { TCAST = "enemy", ENEMY = "enemy", MH = "own", OH = "own", RG = "own", BUFF = "own",
     DOT1 = "own", DOT2 = "own", DOT3 = "own", DOT4 = "own",
-    REACT1 = "own", REACT2 = "own", REACT3 = "own",
+    REACT1 = "own", REACT2 = "own", REACT3 = "own", CD1 = "own", CD2 = "own",
     PLAINS = "own", RESTED = "own", FED = "own", CAST = "own" }
 
 local BAR_DEFAULTS = { mode = "used", after = 3, width = 220, height = 14 }
@@ -57,6 +58,8 @@ local BAR_OVERRIDES = {
     DOT1 = { after = 1 }, DOT2 = { after = 1 }, DOT3 = { after = 1 }, DOT4 = { after = 1 },
     -- a window that closed is over: the ability is gone from the bar the moment it is gone from you
     REACT1 = { after = 0 }, REACT2 = { after = 0 }, REACT3 = { after = 0 },
+    -- a cooldown that is over leaves a full bar for a moment: that is the news
+    CD1 = { after = 1 }, CD2 = { after = 1 },
 
     RG = { after = 10 }, -- a melee class that threw something: keep it up for a while
 }
@@ -76,6 +79,7 @@ local ALIASES = {
     fed = "FED", food = "FED", wellfed = "FED", eat = "FED",
     dot = "DOT1", dot1 = "DOT1", dot2 = "DOT2", dot3 = "DOT3", dot4 = "DOT4",
     react = "REACT1", react1 = "REACT1", react2 = "REACT2", react3 = "REACT3", reactive = "REACT1",
+    cd = "CD1", cd1 = "CD1", cd2 = "CD2", cooldown = "CD1", shank = "CD1",
 }
 
 local isKey, isMode, isAnchor = {}, {}, {}

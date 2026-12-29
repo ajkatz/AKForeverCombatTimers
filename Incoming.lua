@@ -4,11 +4,20 @@
 -- addons. What the client does still announce is UNIT_COMBAT: "this unit was just
 -- hit / dodged / parried / blocked / missed", for you, your target, focus, pet and
 -- group members. It names the VICTIM, never the attacker - so this is a timer of
--- hits landing on one watched unit:
+-- hits landing on a unit. EVERY unit that can be heard is timed, each in its own
+-- BOOK (you, your pet, the group, a friend you target, your enemy's victim under
+-- the token "targettarget"), and the bar shows one of them:
 --
---   hostile target    -> whoever it is attacking (you, or a group member)
+--   hostile target    -> whoever it is attacking (the group member, else "targettarget")
 --   friendly target   -> that friendly (a healer watching the tank)
 --   nothing targeted  -> you
+--   ...and when nobody is hitting that one: whoever in the group IS being hit.
+--
+-- Nothing is thrown away on a change of target (until 2026-12-06 every change wiped
+-- the timer: 56 wipes in one session, each a bar gone until the next hit), and a
+-- healer who keeps the enemy targeted no longer needs the client to say WHO the
+-- enemy's victim is (UnitIsUnit may be a secret in a fight) - the hits are heard
+-- under "targettarget" itself.
 --
 -- Measured in the Forever beta (rogue, open world, 306 events): UNIT_COMBAT stays
 -- readable in combat; the target's attack speed is readable OUT of combat and
@@ -40,7 +49,12 @@ local PHYSICAL = 1
 local AVOIDED = { MISS = true, DODGE = true, PARRY = true, DEFLECT = true }
 local LANDED = { WOUND = true, BLOCK = true, ABSORB = true }
 
-Incoming.watched = "player"
+Incoming.watched = "player"  -- whose book the bar shows
+Incoming.primary = "player"  -- whose it would show if they were being hit
+Incoming.books = {}      -- [unit token] = { tracks, hits, outcomes, interval, confidence, lastHit, count }
+Incoming.targetKind = nil -- "hostile" | "friendly" | nil, kept while the client will not say
+Incoming.watchChanges = 0
+-- the shown book's, under the names the bar, the report and the tests read (see Incoming:Sync)
 Incoming.tracks = {}
 Incoming.hits = {}       -- recent hit times, newest last (diagnostics + tests)
 Incoming.outcomes = {}   -- last few hits: true = predicted, false = not
@@ -86,37 +100,135 @@ local function groupTokenFor(unit)
     return nil
 end
 
+local function newBook()
+    return { tracks = {}, hits = {}, outcomes = {}, interval = nil, confidence = 0, lastHit = nil, count = 0 }
+end
+
+function Incoming:Book(key, create)
+    local book = self.books[key]
+    if not book and create then
+        book = newBook()
+        self.books[key] = book
+    end
+    return book
+end
+
+local function isLive(book, now)
+    for _, track in ipairs(book.tracks) do
+        if now - track.last <= track.interval * IDLE_FACTOR then
+            return true
+        end
+    end
+    return false
+end
+
+function Incoming:IsLive(key, now)
+    local book = self.books[key]
+    return book ~= nil and isLive(book, now)
+end
+
+function Incoming:Sync()
+    local book = self:Book(self.watched, true)
+    self.tracks, self.hits, self.outcomes = book.tracks, book.hits, book.outcomes
+    self.interval, self.confidence = book.interval, book.confidence
+end
+
+local function isGroupToken(unit)
+    return unit == "player" or unit == "pet" or string.find(unit, "^party%d+$") ~= nil or string.find(unit, "^raid%d+$") ~= nil
+end
+
+-- Is the target an enemy or a friend? An answer the client withholds keeps the last one for this target.
+function Incoming:ReadTarget()
+    if not UnitExists("target") then
+        self.targetKind = nil
+        return nil
+    end
+    local canAttack = ask(UnitCanAttack, "player", "target")
+    if canAttack then
+        self.targetKind = "hostile"
+    elseif canAttack == false then
+        local friend = ask(UnitIsFriend, "player", "target")
+        if friend ~= nil then
+            self.targetKind = friend and "friendly" or nil
+        end
+    end
+    return self.targetKind
+end
+
+-- The book a hit under this token is filed in; nil = not a hit this timer keeps.
+function Incoming:BookKeyFor(unit)
+    if type(unit) ~= "string" then
+        return nil
+    end
+    if isGroupToken(unit) then
+        return (unit == "player" or UnitExists(unit)) and unit or nil
+    elseif unit == "targettarget" then
+        return self.targetKind == "hostile" and unit or nil -- whoever my enemy is hitting
+    elseif unit == "target" then
+        return self.targetKind == "friendly" and unit or nil -- a friend I target (hits on an enemy are ours)
+    elseif unit == ns:GetOption("watchUnit") then
+        return unit
+    end
+    return nil
+end
+
+-- Whose hits the bar is for, before asking whether anybody is hitting them; true as second value when
+-- the user named the unit (then nobody else is shown).
 function Incoming:ResolveWatched()
     local override = ns:GetOption("watchUnit")
     if override and UnitExists(override) then
-        return override
+        return override, true
     end
-    if UnitExists("target") then
-        if ask(UnitCanAttack, "player", "target") then
-            if UnitExists("targettarget") then
-                return groupTokenFor("targettarget") or "player"
-            end
-            return "player"
-        elseif ask(UnitIsFriend, "player", "target") and not ask(UnitIsUnit, "target", "player") then
-            return "target"
+    local kind = self:ReadTarget()
+    if kind == "hostile" then
+        if UnitExists("targettarget") then
+            return groupTokenFor("targettarget") or "targettarget"
         end
+    elseif kind == "friendly" and not ask(UnitIsUnit, "target", "player") then
+        return groupTokenFor("target") or "target"
     end
     return "player"
 end
 
 function Incoming:Reset(reason)
-    self.tracks, self.hits, self.outcomes = {}, {}, {}
-    self.interval, self.confidence = nil, 0
+    self.books = {}
+    self:Sync()
     ns:Log("incoming_reset", reason)
     ns:Fire("INCOMING_CHANGED")
 end
 
-function Incoming:UpdateWatched(reason)
-    local watched = self:ResolveWatched()
-    if watched ~= self.watched then
-        self.watched = watched
-        self:Reset("watching " .. watched .. " (" .. reason .. ")")
+-- The bar's book: the primary one while somebody is hitting them; else whoever IS being hit - the one
+-- already shown for as long as that lasts, then the one hit last.
+function Incoming:Choose(reason)
+    local now = GetTime()
+    local primary = self.primary
+    local shown = primary
+    if not self.primaryChosen and not self:IsLive(primary, now) then
+        if self.watched ~= primary and self:IsLive(self.watched, now) then
+            shown = self.watched
+        else
+            local latest
+            for key, book in pairs(self.books) do
+                if key ~= primary and book.lastHit and isLive(book, now)
+                    and (not latest or book.lastHit > latest or (book.lastHit == latest and key < shown)) then
+                    shown, latest = key, book.lastHit
+                end
+            end
+        end
     end
+    local changed = shown ~= self.watched
+    self.watched = shown
+    self:Sync()
+    if changed then
+        self.watchChanges = self.watchChanges + 1
+        ns:Log("incoming_watch", { unit = shown, instead = shown ~= primary and primary or nil, why = reason })
+        ns:Fire("INCOMING_CHANGED")
+    end
+end
+
+function Incoming:UpdateWatched(reason)
+    self.primary, self.primaryChosen = self:ResolveWatched()
+    self:Choose(reason)
     self:ReadPrior(reason)
 end
 
@@ -165,19 +277,21 @@ local function tolerance(interval)
     return math.max(0.3, interval * 0.2)
 end
 
-function Incoming:ExpireTracks(now)
-    for index = #self.tracks, 1, -1 do
-        local track = self.tracks[index]
+function Incoming:ExpireTracks(now, book)
+    local tracks = (book or self).tracks
+    for index = #tracks, 1, -1 do
+        local track = tracks[index]
         if now - track.last > track.interval * IDLE_FACTOR then
-            table.remove(self.tracks, index)
+            table.remove(tracks, index)
         end
     end
 end
 
-function Incoming:NewTrack(now)
+function Incoming:NewTrack(now, book)
+    local tracks = (book or self).tracks
     local interval = self.prior
     if not interval then
-        for _, other in ipairs(self.tracks) do
+        for _, other in ipairs(tracks) do
             if other.hits >= 2 then
                 interval = other.interval -- probably the same kind of mob
                 break
@@ -185,16 +299,16 @@ function Incoming:NewTrack(now)
         end
     end
     local track = { last = now, interval = interval or DEFAULT_INTERVAL, deltas = {}, hits = 1 }
-    if #self.tracks >= MAX_TRACKS then
+    if #tracks >= MAX_TRACKS then
         local stalest = 1
-        for index, other in ipairs(self.tracks) do
-            if other.last < self.tracks[stalest].last then
+        for index, other in ipairs(tracks) do
+            if other.last < tracks[stalest].last then
                 stalest = index
             end
         end
-        table.remove(self.tracks, stalest)
+        table.remove(tracks, stalest)
     end
-    self.tracks[#self.tracks + 1] = track
+    tracks[#tracks + 1] = track
     return track
 end
 
@@ -214,8 +328,8 @@ local function learnInterval(self, track, delta)
     end
 end
 
-local function recordOutcome(self, predicted)
-    local outcomes = self.outcomes
+local function recordOutcome(book, predicted)
+    local outcomes = book.outcomes
     outcomes[#outcomes + 1] = predicted
     if #outcomes > OUTCOME_WINDOW then
         table.remove(outcomes, 1)
@@ -241,10 +355,14 @@ local function trackConfidence(self, track)
     return 0.3
 end
 
-function Incoming:OnHit(now, action)
-    self:ExpireTracks(now)
+-- A melee swing landed on the unit of this book (the shown one when none is named). Every book learns;
+-- the session's score (stats) counts the book the bar shows, or is about to.
+function Incoming:OnHit(now, action, key)
+    key = key or self.watched
+    local book = self:Book(key, true)
+    self:ExpireTracks(now, book)
     local best, bestDiff
-    for _, track in ipairs(self.tracks) do
+    for _, track in ipairs(book.tracks) do
         if now - track.last < DUPLICATE_WINDOW then
             return
         end
@@ -254,57 +372,77 @@ function Incoming:OnHit(now, action)
         end
     end
 
-    local stats = self.stats
-    stats.hits = stats.hits + 1
-    self.hits[#self.hits + 1] = now
-    if #self.hits > 10 then
-        table.remove(self.hits, 1)
+    local counted = key == self.watched or key == self.primary
+    local stats = counted and self.stats or { errors = {} } -- (a book nobody is shown: learned, not scored)
+    stats.hits = (stats.hits or 0) + 1
+    book.count, book.lastHit = book.count + 1, now
+    book.hits[#book.hits + 1] = now
+    if #book.hits > 10 then
+        table.remove(book.hits, 1)
     end
 
     local track, verdict
     if best and math.abs(bestDiff) <= tolerance(best.interval) then
         -- the swing that track was waiting for
         track, verdict = best, "predicted"
-        stats.matched = stats.matched + 1
-        score(self, bestDiff)
-        recordOutcome(self, true)
+        stats.matched = (stats.matched or 0) + 1
+        if counted then
+            score(self, bestDiff)
+        end
+        recordOutcome(book, true)
         learnInterval(self, track, now - track.last)
         track.last, track.hits = now, track.hits + 1
     elseif best and bestDiff > 0 then
         -- late: that attacker was held up. Re-phase; do not learn the gap.
         track, verdict = best, "late"
-        stats.rephased = stats.rephased + 1
-        score(self, bestDiff)
-        recordOutcome(self, false)
+        stats.rephased = (stats.rephased or 0) + 1
+        if counted then
+            score(self, bestDiff)
+        end
+        recordOutcome(book, false)
         track.last = now
     else
         -- earlier than anyone was due (or the first hit of all): another attacker
-        track, verdict = self:NewTrack(now), "new attacker"
-        stats.newAttackers = stats.newAttackers + 1
+        track, verdict = self:NewTrack(now, book), "new attacker"
+        stats.newAttackers = (stats.newAttackers or 0) + 1
         if best then
-            recordOutcome(self, false) -- a hit the bar did not announce
+            recordOutcome(book, false) -- a hit the bar did not announce
         end
     end
 
-    self.interval = track.interval
-    local predicted, total = 0, #self.outcomes
-    for _, outcome in ipairs(self.outcomes) do
+    book.interval = track.interval
+    local predicted, total = 0, #book.outcomes
+    for _, outcome in ipairs(book.outcomes) do
         if outcome then
             predicted = predicted + 1
         end
     end
     local reliability = total > 0 and (0.3 + 0.7 * predicted / total) or 1
-    self.confidence = trackConfidence(self, track) * reliability
+    book.confidence = trackConfidence(self, track) * reliability
+    self:Sync()
 
-    ns:Log("incoming_hit", {
-        on = self.watched,
-        action = action,
-        verdict = verdict,
-        off = best and math.floor(bestDiff * 100) / 100 or nil,
-        interval = math.floor(track.interval * 100) / 100,
-        attackers = #self.tracks,
-    })
+    if counted then
+        ns:Log("incoming_hit", {
+            on = key,
+            action = action,
+            verdict = verdict,
+            off = best and math.floor(bestDiff * 100) / 100 or nil,
+            interval = math.floor(track.interval * 100) / 100,
+            attackers = #book.tracks,
+        })
+    end
     ns:Fire("INCOMING_CHANGED")
+end
+
+-- for /fct diag: every book, in short
+function Incoming:Describe()
+    local now = GetTime()
+    local books = {}
+    for key, book in pairs(self.books) do
+        books[key] = { hits = book.count, attackers = #book.tracks, live = isLive(book, now) or nil,
+            sinceHit = book.lastHit and math.floor((now - book.lastHit) * 10) / 10 or nil, interval = book.interval }
+    end
+    return { watched = self.watched, primary = self.primary, targetKind = self.targetKind or "none", watchChanges = self.watchChanges, books = books }
 end
 
 -- active, fraction (0 -> 1 towards the next hit), remaining, confidence, attackers
@@ -365,12 +503,18 @@ ns:On("UNIT_COMBAT", function(_, unit, action, flagText, amount, school)
         }
     end
 
-    if unit == Incoming.watched and isMeleeSwing(action, school) then
-        Incoming:OnHit(GetTime(), action)
+    if isMeleeSwing(action, school) then
+        local key = Incoming:BookKeyFor(unit)
+        if key then
+            Incoming:OnHit(GetTime(), action, key)
+            Incoming:Choose("hit") -- somebody the bar was not on may be the one being hit now
+        end
     end
 end)
 
 ns:On("PLAYER_TARGET_CHANGED", function()
+    Incoming.targetKind = nil      -- another unit: ask afresh
+    Incoming.books.target = nil    -- "target" is somebody else now (the group's own books stay)
     Incoming:ReadPrior("target changed", true)
     Incoming:UpdateWatched("target changed")
 end)

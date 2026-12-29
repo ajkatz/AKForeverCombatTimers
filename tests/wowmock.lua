@@ -368,6 +368,7 @@ function Mock.install(options)
         build70170 = false,     -- the surname in the realm slot, as the client does since Oct 1 2026
         coldLogin = false,      -- no name at all until PLAYER_LOGIN
         normalizedRealm = true, -- false: no GetNormalizedRealmName(), only the spaced GetRealmName()
+        noRealm = options.noRealm,               -- the client names no realm at all (seen from 2026-11-23): a surname, nothing else
         playerClass = options.class or "WARRIOR",
         playerRace = options.race or "Tauren",
         playerLevel = options.level or 30,
@@ -529,9 +530,9 @@ function Mock.install(options)
         end
         return G.UnitName(unit), "TestRealm"
     end
-    G.GetRealmName = function() return "Test Realm" end
+    G.GetRealmName = function() if state.noRealm then return "" end return "Test Realm" end
     G.GetNormalizedRealmName = function()
-        if state.normalizedRealm == false then
+        if state.normalizedRealm == false or state.noRealm then
             return nil -- a client without it: the spaced GetRealmName(), squeezed, must do
         end
         return "TestRealm"
@@ -682,6 +683,17 @@ function Mock.install(options)
     G.C_Spell = {
         GetSpellName = function(spellID) return state.spellNames[spellID] end,
         GetSpellTexture = function(spellID) return 130000 + spellID end,
+        -- the spell's cooldown as the client gives it: state.cooldowns[spellID] = { startTime, duration };
+        -- nothing set = not on cooldown (zeros); state.cooldownsSecret = the fields come back secret;
+        -- options.noSpellCooldown = a client without the call
+        GetSpellCooldown = (not options.noSpellCooldown) and function(spellID)
+            state.cooldownAsked = (state.cooldownAsked or 0) + 1
+            local known = (state.cooldowns or {})[spellID] or { startTime = 0, duration = 0 }
+            if state.cooldownsSecret then
+                return { startTime = Mock.SECRET, duration = Mock.SECRET, isEnabled = true }
+            end
+            return { startTime = known.startTime, duration = known.duration, isEnabled = true }
+        end or nil,
         -- [spellID] = text ("" = not loaded yet: RequestLoadSpellData is counted, SPELL_DATA_LOAD_RESULT is the scenario's)
         GetSpellDescription = function(spellID) return (state.spellDescriptions or {})[spellID] end,
         RequestLoadSpellData = function(spellID) state.spellRequests = (state.spellRequests or 0) + 1 end,
@@ -692,12 +704,71 @@ function Mock.install(options)
             local name = type(identifier) == "number" and state.spellNames[identifier] or identifier
             local castTime = (state.castTimes or {})[name]
             if castTime == nil then
+                -- by name the client looks in the character's own spellbook: state.spellbook = { [name] = id }.
+                -- A scenario that does not say plays a character who has every class's reactive ability.
+                local id = type(identifier) == "string" and (state.spellbook or Mock.REACTIVE_BOOK)[identifier]
+                state.spellbookAsked = (state.spellbookAsked or 0) + 1
+                if id then
+                    return { name = name, castTime = 0, spellID = id }
+                end
                 return nil
             end
             state.spellInfoAsked = (state.spellInfoAsked or 0) + 1
             return { name = name, castTime = state.castTimeSecret and Mock.SECRET or castTime }
         end or nil,
     }
+    -- What the character has learned, by spell id: options.knownSpells = { [id] = true }. A scenario that does
+    -- not say gets a client without the question (IsPlayerSpell absent); state.knownSecret = it answers a secret.
+    if options.knownSpells then
+        state.knownSpells = options.knownSpells
+        G.IsPlayerSpell = function(spellID)
+            state.knownAsked = (state.knownAsked or 0) + 1
+            if state.knownSecret then
+                return Mock.SECRET
+            end
+            return state.knownSpells[spellID] == true
+        end
+    else
+        G.IsPlayerSpell = nil
+    end
+    -- The spellbook, by name (see C_Spell.GetSpellInfo above): options.spellbook = { [name] = spell id }.
+    -- options.notKnown = { [id] = true } is a client whose C_SpellBook.IsSpellKnown says no to those ids (a
+    -- spell the book lists and the character has not learned); without it the client has no such question.
+    state.spellbook = options.spellbook
+    if options.notKnown then
+        state.notKnown = options.notKnown
+        G.C_SpellBook = {
+            IsSpellKnown = function(spellID)
+                if state.knownSecret then
+                    return Mock.SECRET
+                end
+                return state.notKnown[spellID] ~= true
+            end,
+        }
+    else
+        G.C_SpellBook = nil
+    end
+    -- Stances: options.stances = { { id = 2457, name = "Battle Stance" }, ... }, state.stance = the index
+    -- of the one you are in (0 = none), state.stanceSecret = the client that will not name it. A scenario
+    -- that does not say gets a client without the question.
+    if options.stances then
+        state.stances, state.stance = options.stances, options.stance or 1
+        for _, form in ipairs(state.stances) do
+            state.spellNames[form.id] = form.name
+        end
+        G.GetNumShapeshiftForms = function()
+            return state.stanceSecret and Mock.SECRET or #state.stances
+        end
+        G.GetShapeshiftFormInfo = function(index)
+            local form = state.stances[index]
+            if state.stanceSecret then
+                return Mock.SECRET, Mock.SECRET, Mock.SECRET, Mock.SECRET
+            end
+            return 132000 + form.id, state.stance == index, true, form.id
+        end
+    else
+        G.GetNumShapeshiftForms, G.GetShapeshiftFormInfo = nil, nil
+    end
     -- One creature, one name. A unit the client is protecting has no readable GUID, and then a DoT
     -- on it cannot be filed at all - which the addon treats as "do not guess", not as an error.
     G.UnitGUID = function(unit)
@@ -905,6 +976,15 @@ end
 
 function Mock.hit(unit, action, school)
     Mock.fire("UNIT_COMBAT", unit, action or "WOUND", "", 100, school or 1)
+end
+
+-- the reactive abilities a scenario's character has unless it says otherwise (options.spellbook)
+Mock.REACTIVE_BOOK = { Overpower = 7384, Revenge = 6572, ["Mongoose Bite"] = 1495, Counterattack = 19306, Riposte = 14251 }
+
+-- You change stance (index into options.stances; 0 = none).
+function Mock.stance(index)
+    Mock.state.stance = index
+    Mock.fire("UPDATE_SHAPESHIFT_FORM")
 end
 
 -- A unit event: routed by the unit the frame registered for; the payload is a separate matter (the

@@ -231,12 +231,13 @@ local function realmName()
     return realm
 end
 
--- "First Last - Realm": the character's full name and realm - or nil while the client does not know the
--- name yet (a cold login's ADDON_LOADED). Since client build 1.60.1.70170 (Oct 1 2026) WoW: Forever puts
--- the SURNAME where the realm used to be: UnitFullName("player") answers "Purrdee", "Bubson" where earlier
--- builds said "Purrdee Bubson", "ClassicBetaPvE". So whatever sits in the realm slot and is not the realm
--- is the surname, and both builds end up with the key the profiles were saved under all along.
-local function characterKey()
+-- The character's full name ("First Last") and the realm - each nil while the client does not give it (a
+-- cold login's ADDON_LOADED knows no name). WoW: Forever puts the SURNAME where other clients put the
+-- realm: UnitFullName("player") answers "Purrdee", "Bubson", so whatever sits in the second slot and is
+-- not the realm is the surname. The realm is not part of who a character is here: since 2026-11-23 the
+-- client names none at login for characters it named one for the day before - and the surname, taken for
+-- the realm then, began a second profile ("Chain - Rain" beside "Chain Rain - Realm").
+local function characterName()
     local name, slot
     if UnitFullName then
         name, slot = UnitFullName("player")
@@ -247,15 +248,29 @@ local function characterKey()
     end
     local realm = realmName()
     slot = readable(slot)
-    if slot and realm and squeezeRealm(slot) ~= realm then
+    if slot and not (realm and squeezeRealm(slot) == realm) then
         name = name .. " " .. slot
-    elseif slot and not realm then
-        realm = squeezeRealm(slot)
     end
-    if not realm then
-        return nil
+    return name, realm
+end
+
+-- The key of the character's profile: "First Last - Realm" while the client names a realm; without one,
+-- the profile the name already has - under no realm, or under whatever realm it was saved with - and
+-- "First Last" for a name never seen. One name, one profile: olderSpellings folds the rest into it.
+local function profileKey(chars, name, realm)
+    if realm then
+        return name .. " - " .. realm
     end
-    return name .. " - " .. realm
+    if type(chars[name]) == "table" then
+        return name
+    end
+    local found
+    for key, profile in pairs(chars) do
+        if type(profile) == "table" and string.match(key, "^(.-) %- ") == name and (not found or key < found) then
+            found = key
+        end
+    end
+    return found or name
 end
 
 -- Missing values in `target` are filled from `source`, down into nested tables. Nothing that is already
@@ -271,32 +286,40 @@ local function fillGaps(target, source)
     end
 end
 
--- The spellings earlier versions saved the same character under, best first:
---   "First - Last"               build 70170 before this version: the surname was taken for the realm;
---   "First Last - Spaced Realm"  an unsqueezed realm;
+-- The spellings the same character was saved under, best first:
+--   "First - Last"               the surname taken for the realm: build 70170 before the full key, and again
+--                                from 2026-11-23, when the client stopped naming a realm at login;
+--   "First Last", "First Last - Any Realm"
+--                                the same name under no realm, an unsqueezed realm or another realm: the
+--                                game knows a character by its first and last name alone;
 --   "Unknown - Realm"            a cold login, the name not known yet when the addon loaded. Every character
 --                                that logged in cold shares it, so it goes to the first one to log in after
 --                                the update, to fill gaps only.
-local function olderSpellings(chars, key)
-    local name, realm = string.match(key, "^(.-) %- (.+)$")
-    local found = {}
-    local first, last = string.match(name, "^(%S+) (%S+)$")
-    if first and type(chars[first .. " - " .. last]) == "table" then
-        found[#found + 1] = first .. " - " .. last
-    end
-    local unsqueezed = {}
-    for other in pairs(chars) do
-        local otherName, otherRealm = string.match(other, "^(.-) %- (.+)$")
-        if other ~= key and type(chars[other]) == "table" and otherName == name and otherRealm and squeezeRealm(otherRealm) == realm then
-            unsqueezed[#unsqueezed + 1] = other
+local function olderSpellings(chars, key, name, realm)
+    local found, taken = {}, { [key] = true }
+    local function take(other)
+        if not taken[other] and type(chars[other]) == "table" then
+            taken[other] = true
+            found[#found + 1] = other
         end
     end
-    table.sort(unsqueezed)
-    for _, other in ipairs(unsqueezed) do
-        found[#found + 1] = other
+    local first, last = string.match(name, "^(%S+) (.+)$")
+    if first then
+        take(first .. " - " .. last)
+        take(first .. " - " .. squeezeRealm(last))
     end
-    if type(chars["Unknown - " .. realm]) == "table" then
-        found[#found + 1] = "Unknown - " .. realm
+    local same = {}
+    for other in pairs(chars) do
+        if other == name or string.match(other, "^(.-) %- ") == name then
+            same[#same + 1] = other
+        end
+    end
+    table.sort(same)
+    for _, other in ipairs(same) do
+        take(other)
+    end
+    if realm then
+        take("Unknown - " .. realm)
     end
     return found
 end
@@ -306,13 +329,14 @@ end
 -- initDB takes any early write; it is folded in here. A profile saved under an older spelling is adopted
 -- once: this profile keeps what it has, the older ones fill its gaps and are removed.
 local function bindProfile()
-    local key = characterKey()
+    local name, realm = characterName()
+    local key = name and profileKey(ns.db.chars, name, realm)
     if not key then
         ns:Log("profile", { key = false, note = "the client did not give the character's name at login" })
         return
     end
     local chars = ns.db.chars
-    local adopted = olderSpellings(chars, key)
+    local adopted = olderSpellings(chars, key, name, realm)
     local cdb = chars[key]
     if type(cdb) ~= "table" then
         cdb = {}
@@ -327,8 +351,8 @@ local function bindProfile()
     end
     cdb.options = cdb.options or {}
     ns.characterKey, ns.cdb = key, cdb
-    if #adopted > 0 then
-        ns:Log("profile", { key = key, adopted = adopted })
+    if #adopted > 0 or not realm then
+        ns:Log("profile", { key = key, adopted = adopted, realm = realm or false })
     end
 end
 

@@ -350,10 +350,16 @@ function Diagnostics:Collect()
         rangedWeapon = sanitize(ns.Swings.ranged),
         autoShot = sanitize(ns.Swings.autoRepeat), -- starts, and how long after each the first swing came
         movement = sanitize(ns.Swings.movement), -- the feet, by the client's own events
+        -- melee in a fight: speed changes guessed, swings against the bar, and each cast against the swing after it
+        paces = sanitize(ns.Swings.paces),
+        learnedPaces = sanitize(ns.cdb and ns.cdb.swingPaces),
+        lateness = sanitize(ns.Swings.lateness),
+        castSwings = sanitize(ns.Swings.castWatch),
     }
 
     report.enemy = {
         watched = incoming.watched,
+        watching = sanitize(incoming:Describe()), -- who the bar would show, who it shows, and every unit's book
         interval = incoming.interval,
         confidence = incoming.confidence,
         prior = incoming.prior,
@@ -429,6 +435,11 @@ function Diagnostics:Collect()
     if ns.Reactive then
         report.reactive = sanitize(ns.Reactive:Report())
         report.reactive.recent = sanitize(ns.Reactive.samples)
+    end
+    -- The cooldown bars: what has one, the lengths in use (given, learned, the table), what the client
+    -- said when asked (plain / secret / nothing - whether its own answer can be had in a fight), the last few.
+    if ns.Cooldowns then
+        report.cooldowns = sanitize(ns.Cooldowns:Report())
     end
     report.bars = { settings = sanitize(ns.cdb.bars), order = sanitize(ns.BarSettings:GetOrder()),
         position = sanitize(ns.cdb.position), locked = ns:GetOption("locked") and true or false }

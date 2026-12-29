@@ -26,8 +26,10 @@ Dots.MAX_SLOTS = 4 -- how many DoTs can have a bar of their own
 local CLASS_DEFAULTS = {
     SHAMAN = { "Flame Shock" },
     HUNTER = { "Serpent Sting" },
-    PRIEST = { "Shadow Word: Pain" },
-    WARLOCK = { "Corruption", "Immolate", "Bane of Agony" }, -- Forever's name for Curse of Agony
+    -- Devouring Plague is every race's on Forever, but not every priest's: its row is for those who learned it (LEARNED_RANKS)
+    PRIEST = { "Shadow Word: Pain", "Devouring Plague" },
+    -- Bane of Agony is Forever's name for Curse of Agony; Siphon Life is a talent: its row is for those who have it (LEARNED_RANKS)
+    WARLOCK = { "Corruption", "Immolate", "Bane of Agony", "Siphon Life" },
     DRUID = { "Moonfire", "Rip" },
     ROGUE = { "Rupture" },
     WARRIOR = { "Rend" },
@@ -51,10 +53,12 @@ local DURATIONS = {
     ["flame shock"] = 12,
     ["serpent sting"] = 15,
     ["shadow word: pain"] = 18,
+    ["devouring plague"] = 24, -- all six ranks (the client's spell tables, build 71619); cast in Shadowform, so never out of a fight
     ["corruption"] = 18,      -- ranks 3 and up; ranks 1 and 2 run for less, see RANK_SECONDS
     ["immolate"] = 15,
     ["bane of agony"] = 24,   -- Forever renamed Curse of Agony (and Curse of Doom: Bane of Doom)
     ["curse of agony"] = 24,
+    ["siphon life"] = 30,     -- all four ranks (the client's spell tables, build 71037)
     ["moonfire"] = 12,
     ["rend"] = 21,            -- ranks 5 and up; ranks 1 to 4 run for less, see RANK_SECONDS
 }
@@ -72,7 +76,8 @@ local RANK_SECONDS = {
 local SCHOOL = {
     ["flame shock"] = 4, ["immolate"] = 4,
     ["serpent sting"] = 8,
-    ["shadow word: pain"] = 32, ["corruption"] = 32, ["bane of agony"] = 32, ["curse of agony"] = 32,
+    ["shadow word: pain"] = 32, ["devouring plague"] = 32, ["corruption"] = 32, ["bane of agony"] = 32, ["curse of agony"] = 32,
+    ["siphon life"] = 32,
     ["moonfire"] = 64,
     ["rend"] = 1, ["rupture"] = 1, ["rip"] = 1, ["garrote"] = 1,
 }
@@ -136,9 +141,53 @@ function Dots:SpellForSlot(slot)
     return self:GetTracked()[slot]
 end
 
+-- A DoT not everyone of the class has, in the class's own list - a talent (Siphon Life), or a spell learned
+-- late and used by one kind of priest (Devouring Plague): its row is for the character who has it.
+-- A tracked DoT keeps a row whether it is running or not, so without this every warlock would carry an
+-- empty one for Siphon Life. The client is asked by rank id; one that will not say (no such function, or a
+-- secret) leaves the row in place, and a cast of the spell settles it for good. A list you made yourself is
+-- never second-guessed: what you added has its row.
+local LEARNED_RANKS = {
+    ["siphon life"] = { 18265, 18879, 18880, 18881 },
+    ["devouring plague"] = { 2944, 19276, 19277, 19278, 19279, 19280 },
+}
+local talentKnown = {} -- [spell] = true / false, kept until the spellbook changes; nil = not asked yet
+local talentCast = {}  -- [spell] = true once it was cast: proof that outlasts anything the client says, until a reload
+
+local function hasTalent(spell)
+    local ranks = LEARNED_RANKS[spell]
+    if not ranks or talentCast[spell] then
+        return true
+    end
+    if talentKnown[spell] ~= nil then
+        return talentKnown[spell]
+    end
+    local ask = type(IsPlayerSpell) == "function" and IsPlayerSpell or (type(IsSpellKnown) == "function" and IsSpellKnown) or nil
+    if not ask then
+        return true
+    end
+    local known = false
+    for _, id in ipairs(ranks) do
+        local ok, answer = pcall(ask, id)
+        if not ok or ns.IsSecret(answer) then
+            return true -- it will not say just now: ask again next time
+        end
+        if answer == true then
+            known = true
+            break
+        end
+    end
+    talentKnown[spell] = known
+    return known
+end
+
 function Dots:SlotLabel(key)
     local slot = tonumber(string.match(key or "", "^DOT(%d+)$"))
-    return slot and self:SpellForSlot(slot) or nil
+    local name = slot and self:SpellForSlot(slot) or nil
+    if name and not (ns.cdb and type(ns.cdb.dots) == "table") and not hasTalent(string.lower(name)) then
+        return nil
+    end
+    return name
 end
 
 ------------------------------------------------------------------------
@@ -193,9 +242,22 @@ end
 ------------------------------------------------------------------------
 -- How long it runs: what an aura taught us, else what we know, else nothing
 ------------------------------------------------------------------------
+-- the length you gave a spell yourself ('/fct dot add <spell> <seconds>'): for a spell the table does not
+-- list and no aura can teach - one that is only ever cast in a fight, where auras are shut - and the last
+-- word on any other, since it was said on purpose
+local function givenSeconds(spell)
+    local given = ns.cdb and ns.cdb.dotSeconds
+    local seconds = type(given) == "table" and given[spell] or nil
+    return type(seconds) == "number" and seconds > 0 and seconds or nil
+end
+
 local function durationFor(spell, spellID)
     if COMBO_SECONDS[spell] then
         return nil -- bought with points nobody can read: no fixed answer exists to give
+    end
+    local given = givenSeconds(spell)
+    if given then
+        return given
     end
     if spellID then
         return learned[spellID] or RANK_SECONDS[spellID] or learned[spell] or DURATIONS[spell]
@@ -231,6 +293,10 @@ local landing -- { key, spell, serial, school, deadline }
 local lookBack -- (defined with the UNIT_COMBAT handler below) the words of the last half second, weighed at once
 Dots.landingSamples = {} -- the first UNIT_COMBAT events seen while a cast's landing was in question, each with its verdict
 local LANDING_SAMPLES_MAX = 16
+-- ... and the last few casts whose landing was in question, each with the words it was given and how it
+-- ended: after a miss that kept its bar, '/fct diag' shows what the client said (or that it said nothing)
+Dots.landingCasts = {}
+local LANDING_CASTS_MAX, LANDING_WORDS_MAX = 12, 8
 
 local function plainOr(value, fallback)
     if ns.IsSecret(value) then
@@ -263,6 +329,7 @@ end
 local function settleLanding(at)
     if landing and at > landing.deadline then
         Dots.stats.landingUnknown = Dots.stats.landingUnknown + 1
+        landing.record.outcome = #landing.record.words == 0 and "no word within the second" or "no verdict in the words"
         landing = nil
     end
 end
@@ -272,7 +339,13 @@ local function armLanding(key, spell, entry, at)
     if SCHOOL[spell] == 1 then
         return -- a bleed: its miss looks exactly like a white swing's
     end
-    landing = { key = key, spell = spell, serial = entry.serial, school = SCHOOL[spell], deadline = at + LANDING_SECONDS }
+    local record = { t = math.floor(at * 1000) / 1000, spell = spell, key = kindOf(key), words = {}, outcome = "open",
+        combat = type(InCombatLockdown) == "function" and InCombatLockdown() and true or false }
+    Dots.landingCasts[#Dots.landingCasts + 1] = record
+    if #Dots.landingCasts > LANDING_CASTS_MAX then
+        table.remove(Dots.landingCasts, 1)
+    end
+    landing = { key = key, spell = spell, serial = entry.serial, school = SCHOOL[spell], deadline = at + LANDING_SECONDS, record = record }
     if lookBack then
         lookBack(at)
     end
@@ -867,6 +940,9 @@ local function onCast(_, _, castGUID, spellID)
     if not Dots:IsTracked(spell) then
         return
     end
+    if LEARNED_RANKS[spell] then
+        talentCast[spell] = true -- cast, so known - whatever the client said or would not say
+    end
     local begun = (not ns.IsSecret(castGUID) and type(castGUID) == "string") and castsBegun[castGUID] or nil
     if castGUID ~= nil and not ns.IsSecret(castGUID) then
         castsBegun[castGUID] = nil
@@ -985,8 +1061,23 @@ local function judge(unit, action, flagText, amount, school, at, before)
             Dots.stats.landed = Dots.stats.landed + 1
         end
     end
+    landing.record.outcome = missed and "not landed" or "landed"
     landing = nil
     return (missed and "not landed" or "landed") .. (before and " (the word came before the cast)" or "")
+end
+
+-- a word and its verdict onto the record of the cast it was weighed for; what the unit's token resolved to
+-- goes beside it, since "another unit" is the verdict a mismatch of keys would give
+local function recordWord(record, unit, action, flagText, amount, school, verdict)
+    if not record or #record.words >= LANDING_WORDS_MAX then
+        return
+    end
+    local plainUnit = not ns.IsSecret(unit) and type(unit) == "string"
+    record.words[#record.words + 1] = {
+        unit = plainOr(unit, "?"), action = plainOr(action, "?"), flag = plainOr(flagText, ""), amount = plainOr(amount, "?"),
+        school = plainOr(school, "?"), verdict = verdict, unitKey = plainUnit and kindOf(keyOfUnit(unit)) or "?",
+        targetKey = kindOf(targetKey),
+    }
 end
 
 -- a cast just armed: the words of the last half second may already have told
@@ -998,9 +1089,10 @@ lookBack = function(at)
         end
         if landing and not word.weighed then -- a word weighed for an earlier cast is spent
             word.weighed = true
-            local spell, kind = landing.spell, kindOf(landing.key)
+            local spell, kind, record = landing.spell, kindOf(landing.key), landing.record
             local verdict = judge(word.unit, word.action, word.flag, word.amount, word.school, word.t, true)
             noteLanding(word.unit, word.action, word.flag, word.amount, word.school, verdict, spell, kind)
+            recordWord(record, word.unit, word.action, word.flag, word.amount, word.school, verdict .. " (before the cast)")
             if not landing then
                 return
             end
@@ -1022,9 +1114,12 @@ local function onUnitCombat(_, unit, action, flagText, amount, school)
         return
     end
     word.weighed = true -- weighed now, for this cast: never again for the next
-    local spell, kind = landing.spell, kindOf(landing.key)
+    local spell, kind, record = landing.spell, kindOf(landing.key), landing.record
     local verdict = judge(unit, action, flagText, amount, school, at, false)
     noteLanding(unit, action, flagText, amount, school, verdict, spell, kind)
+    if verdict ~= "too late" then
+        recordWord(record, unit, action, flagText, amount, school, verdict)
+    end
     if verdict == "too late" then
         word.weighed = nil -- that cast is over: the word may yet be the next cast's
         settleLanding(at)
@@ -1064,6 +1159,8 @@ end)
 ns:On("NAME_PLATE_UNIT_ADDED", function(_, token)
     plateAdded(token)
 end)
+-- a talent learned or unlearned changes which rows there are: the next layout asks again
+ns:On("SPELLS_CHANGED", function() talentKnown = {} end)
 -- UNIT_HEALTH fires when the target dies (the value is secret; the event is not), UNIT_FLAGS too
 ns:On("UNIT_HEALTH", function(_, unit) if unit == "target" then dropIfDead("target") end end)
 ns:On("UNIT_FLAGS", function(_, unit) if unit == "target" then dropIfDead("target") end end)
@@ -1094,16 +1191,31 @@ function Dots:Report()
         standIns = self.stats.standIns or 0, skipped = self.stats.skipped or 0,
         dropped = { dead = self.stats.droppedDead, gone = self.stats.droppedGone },
         landing = { landed = self.stats.landed, notLanded = self.stats.notLanded, unknown = self.stats.landingUnknown, pending = landing ~= nil,
-            samples = self.landingSamples },
+            samples = self.landingSamples, casts = self.landingCasts },
         expected = COMBO_SECONDS, tracked = self:GetTracked() }
 end
 
 ------------------------------------------------------------------------
 -- Commands
 ------------------------------------------------------------------------
-ns:RegisterCommand("dot", "which of your damage-over-time spells get a bar: '/fct dot' lists, 'add <spell name>', 'remove <spell name>', 'reset'", function(rest)
+local MAX_GIVEN_SECONDS = 3600
+local USAGE = "usage: /fct dot | add <spell name> [seconds] | remove <spell name> | reset"
+
+ns:RegisterCommand("dot", "which of your damage-over-time spells get a bar: '/fct dot' lists, 'add <spell name> [seconds]', 'remove <spell name>', 'reset'", function(rest)
     local what, name = string.match(rest or "", "^%s*(%S*)%s*(.-)%s*$")
     what = string.lower(what or "")
+    local seconds
+    if what == "add" then
+        -- a number at the end is the length, not part of the name: 'add Devouring Plague 24'
+        local before, number = string.match(name, "^(.-)%s+(%d+%.?%d*)$")
+        if before and before ~= "" then
+            name, seconds = before, tonumber(number)
+            if not seconds or seconds <= 0 or seconds > MAX_GIVEN_SECONDS then
+                ns:Print(USAGE)
+                return
+            end
+        end
+    end
     if (what == "add" or what == "remove") and name ~= "" then
         local list = {}
         for _, tracked in ipairs(Dots:GetTracked()) do
@@ -1119,13 +1231,21 @@ ns:RegisterCommand("dot", "which of your damage-over-time spells get a bar: '/fc
             end
             list[#list + 1] = name
         end
+        local key = string.lower(name)
+        if seconds then
+            ns.cdb.dotSeconds = type(ns.cdb.dotSeconds) == "table" and ns.cdb.dotSeconds or {}
+            ns.cdb.dotSeconds[key] = seconds
+        elseif what == "remove" and type(ns.cdb.dotSeconds) == "table" then
+            ns.cdb.dotSeconds[key] = nil -- its length goes with it
+        end
         ns.cdb.dots = list
         ns:Fire("BARS_CHANGED") -- a row appears with the first tracked DoT, and goes with the last
     elseif what == "reset" then
         ns.cdb.dots = nil
+        ns.cdb.dotSeconds = nil
         ns:Fire("BARS_CHANGED")
     elseif what ~= "" then
-        ns:Print("usage: /fct dot | add <spell name> | remove <spell name> | reset")
+        ns:Print(USAGE)
         return
     end
 
@@ -1134,7 +1254,8 @@ ns:RegisterCommand("dot", "which of your damage-over-time spells get a bar: '/fc
         or "nothing (so they take no rows) - /fct dot add <spell name>")
     for index, spellName in ipairs(tracked) do
         local spell = string.lower(spellName)
-        local seconds = learned[spell] or DURATIONS[spell]
+        local given = givenSeconds(spell)
+        local seconds = given or learned[spell] or DURATIONS[spell]
         local ranks = {}
         for id, length in pairs(learned) do
             if learnedNames[id] == spell then
@@ -1155,12 +1276,13 @@ ns:RegisterCommand("dot", "which of your damage-over-time spells get a bar: '/fc
                 #lengths > 0 and table.concat(lengths, ", ") or "nothing yet - cast it out of combat")
         elseif seconds then
             how = string.format("%.4g seconds", seconds)
-                .. (learned[spell] and " (seen on a real aura)" or " (from the table, the top ranks)")
+                .. (given and " (the length you gave)" or learned[spell] and " (seen on a real aura)" or " (from the table, the top ranks)")
             if #ranks > 0 then
                 how = how .. "; seen on real auras: " .. table.concat(ranks, ", ")
             end
         else
-            how = "|cffffd100no duration known yet|r - cast it once out of combat and the aura will teach us"
+            how = "|cffffd100no duration known yet|r - cast it once out of combat and the aura will teach us, or say how long it runs: "
+                .. "/fct dot add " .. spellName .. " <seconds>"
         end
         ns:Print(string.format("  bar %d: %s - %s", index, spellName, how))
     end

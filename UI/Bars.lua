@@ -53,6 +53,9 @@ local COLORS = {
     REACT1 = { 0.95, 0.75, 0.20 },
     REACT2 = { 0.95, 0.55, 0.20 },
     REACT3 = { 0.85, 0.35, 0.20 },
+    -- waiting, not urgent: cool where the windows are hot
+    CD1 = { 0.30, 0.72, 0.78 },
+    CD2 = { 0.35, 0.58, 0.80 },
     PLAINS = { 0.45, 0.80, 0.45 }, -- (Plainsrunning recolours it: green while it grows, red while it drains)
     RESTED = { 0.45, 0.65, 0.95 }, -- the sleeping bag's Well Rested count-up
     FED = { 0.90, 0.60, 0.25 },    -- eating buff food: the count-up to Well Fed
@@ -83,10 +86,12 @@ local SOURCES = {
     REACT1 = function(now) return ns.Reactive and ns.Reactive:Get(1, now) or nil end,
     REACT2 = function(now) return ns.Reactive and ns.Reactive:Get(2, now) or nil end,
     REACT3 = function(now) return ns.Reactive and ns.Reactive:Get(3, now) or nil end,
+    CD1 = function(now) return ns.Cooldowns and ns.Cooldowns:Get(1, now) or nil end,
+    CD2 = function(now) return ns.Cooldowns and ns.Cooldowns:Get(2, now) or nil end,
 }
 local TEST_CYCLES = { ENEMY = 2.0, MH = 2.6, OH = 1.7, RG = 3.0, CAST = 2.5, TCAST = 3.2, BUFF = 9.0,
     PLAINS = 6.0, RESTED = 8.0, FED = 10.0, DOT1 = 12.0, DOT2 = 15.0, DOT3 = 18.0, DOT4 = 24.0,
-    REACT1 = 5.0, REACT2 = 5.0, REACT3 = 5.0 }
+    REACT1 = 5.0, REACT2 = 5.0, REACT3 = 5.0, CD1 = 10.0, CD2 = 30.0 }
 
 local root, upper, lower -- the seam (what moves), and the two halves hanging off it
 local bars = {}          -- [key] = bar
@@ -578,7 +583,8 @@ local function setIdleLook(bar)
     bar.status:SetValue(0)
     bar.spark:Hide()
     bar.label:SetText((ns.Dots and ns.Dots:SlotLabel(bar.key))
-        or (ns.Reactive and ns.Reactive:SlotLabel(bar.key)) or Settings.LABELS[bar.key])
+        or (ns.Reactive and ns.Reactive:SlotLabel(bar.key))
+        or (ns.Cooldowns and ns.Cooldowns:SlotLabel(bar.key)) or Settings.LABELS[bar.key])
     bar.icon:SetTexture(nil)
     bar.fraction = nil
 end
@@ -706,6 +712,8 @@ local function progressFor(key, now, testing)
         return active, fraction, remaining, Swings.state[key].outOfRange, text, COLORS.AIM, phase
     elseif phase == "wait" then
         return active, fraction, remaining, Swings.state[key].outOfRange, nil, COLORS[key], phase
+    elseif phase == "ready" then
+        return active, fraction, remaining, false, "ready", nil, phase -- a melee swing due and not swung yet: the bar holds full
     end
     return active, fraction, remaining, Swings.state[key].outOfRange
 end
@@ -743,6 +751,8 @@ local function applies(key, now)
         return ns.Dots ~= nil and ns.Dots:SlotLabel(key) ~= nil
     elseif string.find(key, "^REACT%d$") then
         return ns.Reactive ~= nil and ns.Reactive:SlotLabel(key) ~= nil
+    elseif string.find(key, "^CD%d$") then
+        return ns.Cooldowns ~= nil and ns.Cooldowns:SlotLabel(key) ~= nil
     elseif key == "PLAINS" then
         return ns.Plains ~= nil and ns.Plains:Applies()
     elseif key == "RESTED" then

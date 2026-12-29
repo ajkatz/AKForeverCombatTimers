@@ -1,5 +1,70 @@
 # AKForeverCombatTimers
 
+## 0.6.1
+
+- **A priest's Devouring Plague has its bar.** It was on no list and had no length, and `/fct dot add` could
+  not help: an unlisted spell waited for a readable aura to teach its length, and Devouring Plague is only
+  ever cast in a fight, where auras are shut. It is now the priest's second DoT bar after Shadow Word: Pain
+  - 24 seconds at every rank - with a row only for a priest who has learned it. (Asked for on CurseForge.)
+- **Any DoT, with the length you give it: `/fct dot add <spell> <seconds>`.** For a spell the addon does not
+  list. Your number is the last word on that spell; `/fct dot remove` forgets it, `/fct dot reset` forgets
+  them all. `/fct dot` now says how to give a length where none is known.
+- **A cooldown bar for a rogue's Shank** (`/fct cd`). It fills over the ten seconds until Shank can be
+  pressed again, started by your own cast, so it counts real seconds in a fight; Preparation finishes it.
+  Flash of Steel shortens the cooldown and the game hides by how much in a fight, so the bar learns it from
+  you: a Shank sooner than the bar said proves the shorter cooldown, which is kept per character - the first
+  talented Shank still shows ten seconds. Out of a fight the game's own answer sets it straight. A row only
+  for a rogue who has learned Shank. `/fct cd add <spell> <seconds>` gives any other ability a cooldown bar
+  (two at most), `/fct cd remove`, `/fct cd reset`; `/fct bar shank never` switches it off. New and not yet
+  checked in the game. (Asked for on CurseForge.)
+
+- **No Revenge bar for a Revenge you cannot press.** The Revenge window opened on every block, dodge and
+  parry - also on a warrior who had not learned Revenge, and in Battle or Berserker Stance, where it cannot
+  be used. A reactive bar now opens only for an ability you have learned, Revenge only in Defensive Stance
+  and Overpower only in Battle Stance; leaving the stance shuts an open window. A class's own bar for an ability not yet learned takes
+  no row until it is (a list of your own, `/fct react add`, keeps its rows). Where the game will not say
+  what you know or which stance you are in, nothing is held back, and using the ability overrules either
+  answer. `/fct react` prints how many windows were held back; `/fct diag` carries what the game said
+  (`reactive.known`, `reactive.stance`, `reactive.gates`).
+
+- **Your swing bar keeps up with Flurry.** In a fight the game hides your own attack speed, so a haste
+  effect that came or went never reached the bar: on a shaman with Flurry 45 of 194 swings landed 0.87 s
+  before or after it said. The addon now learns the changes from the swings themselves - "at this pace, a
+  speed change led to that one" - and at the next hidden change takes the one seen most often and rescales
+  what is left of the swing. Replayed over that session: swings within a tenth of a second of the bar went
+  from 115 to 147 of 194. The first change at a pace never seen changing still passes unguessed, and where
+  one pace leads to two others the rarer one is missed (the swing after it sets the bar straight). What was
+  learned is kept per character.
+- **A swing that is due says "ready".** When the cooldown is over and the swing has not come - a cast under
+  way, the enemy a step out of reach - the bar holds full with "ready" in place of the seconds, until the
+  swing lands (in a fight, with a living enemy targeted and in reach, for eight seconds at most). Before, the
+  bar just went away. Measured: late swings come in steps of half a second.
+- **What a cast does to the swing after it is being measured, not assumed.** Each of your casts with a cast
+  time is put on record with the swing before and the swing after it, and judged against each rule - the
+  cooldown starts over, the swing waits, the swing is pushed back. `/fct swing` prints the count per rule,
+  `/fct diag` carries the records (`player.castSwings`, `player.lateness`). The bar follows no rule yet.
+- **The enemy bar no longer starts over at every change of target.** Every unit that can be heard - you,
+  your pet, the group, a friend you target, your enemy's victim - is timed in a book of its own, and a
+  change of target throws nothing away (it used to wipe the timer: 56 times in one session). The bar is for
+  the one it always was for; when nobody is hitting them, it shows whoever in the group IS being hit, by
+  name, and stays with them while that lasts.
+- **Healing with the enemy targeted: its swings on the tank show.** The addon had to ask the game who the
+  enemy's victim is, and fell back to you when the game would not say in a fight - so a healer saw nothing.
+  The hits are now heard under the enemy's victim directly, whoever that is.
+
+- **One character, one profile - a surname is no realm.** Since 2026-11-23 the game names no realm at
+  login for characters it named one for the day before. The addon then took the surname for the realm and
+  began a second, empty profile ("Chain - Rain" beside "Chain Rain - Realm"): everything saved for that
+  character looked reset. A character is now known by its first and last name and keeps the profile it
+  has, whatever the game says about the realm that day. The profile begun in between is folded into it at
+  that character's next login: the long-standing one keeps its values, what was only set since fills
+  the gaps. The diag report says when the game named no realm.
+
+- **Siphon Life has a bar.** A warlock's fourth DoT bar is Siphon Life: thirty seconds at every rank (the
+  client's own spell tables). It was never on the warlock's list, so nothing was drawn for it. It is a
+  talent, so the row is only there for a warlock who has it - nobody else gets an empty row; a list of
+  your own (`/fct dot add`) is left as you made it.
+
 ## 0.6.0
 
 - **DoT bars: two mobs of one name no longer share their bars.** In a fight the game hides who the target

@@ -28,13 +28,15 @@ locked with a button.
   two cast bars are switched off once ours has proven it works (`/fct casts blizzard show` puts them back).
 - **A buff bar** - first of all a rogue's Slice and Dice. In a fight your auras cannot be read on this client, so the
   bar is estimated from the combo points you spent, through a curve the client evaluates: the right length, no numbers.
-- **DoT bars** (`/fct dot`) - one bar per tracked damage-over-time spell (Corruption, Immolate, Bane of Agony, Flame
-  Shock, Serpent Sting, Shadow Word: Pain, Rupture, Rip, Rend ...), up to four, kept per enemy and shown for your current
-  target. Your own casts are never secret, so these count real seconds in a fight - the length by rank where ranks
+- **DoT bars** (`/fct dot`) - one bar per tracked damage-over-time spell (Corruption, Immolate, Bane of Agony, Siphon Life, Flame
+  Shock, Serpent Sting, Shadow Word: Pain, Devouring Plague, Rupture, Rip, Rend ...), up to four, kept per enemy and shown for your current
+  target. A spell that is not listed takes the length you give it (`/fct dot add <spell> <seconds>`). Your own casts are never secret, so these count real seconds in a fight - the length by rank where ranks
   differ (Corruption, Rend) - and a readable aura corrects them. A DoT lands on the target it was begun on, a mob that
   dies loses its bars at once.
 - **Reactive windows** (`/fct react`) - a warlock's Nightfall proc, and Overpower, Revenge, Mongoose Bite, Counterattack, Riposte: the five seconds
   after a dodge, parry or block.
+- **Cooldown bars** (`/fct cd`) - a rogue's Shank: the seconds until it can be pressed again, ended early by Preparation,
+  a talent-shortened cooldown learned from your own casts. Any other ability with `/fct cd add <spell> <seconds>`.
 - **The Plainsrunning ramp** for tauren: gaining and losing on two separate clocks (`/fct plains`).
 
 ### The block
@@ -56,8 +58,9 @@ the seam with your cast bar on top, the enemy's hang below - with either pinning
 | `/fct anchor left\|center\|right`, `/fct center`, `/fct snap on\|off` | which point of the block is pinned; centre it; snap to the centre line |
 | `/fct grow down\|up`, `/fct reverse on\|off` | the seam or the floor pinned; the picture the other way up |
 | `/fct fade on\|off` | bars fade in and out, or pop |
-| `/fct dot add Flame Shock`, `/fct dot remove ...`, `/fct dot reset` | which DoTs get a bar (defaults per class) |
+| `/fct dot add Flame Shock`, `/fct dot add <spell> <seconds>`, `/fct dot remove ...`, `/fct dot reset` | which DoTs get a bar (defaults per class), and the length of one that is not listed |
 | `/fct react add Overpower`, `/fct react reset` | which reactive abilities get a bar |
+| `/fct cd add Kick 10`, `/fct cd remove ...`, `/fct cd reset` | which abilities get a cooldown bar (a rogue starts with Shank) |
 | `/fct buff add <spell>`, `/fct buff reset` | what the buff bar tracks |
 | `/fct enemy`, `/fct watch auto\|focus\|party2` | the incoming-hit bar, and whose hits to time |
 | `/fct casts on\|off`, `/fct casts player\|target on\|off`, `/fct blizzard hide\|show` | the cast bars; Blizzard's own swing timer |
